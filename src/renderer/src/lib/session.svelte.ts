@@ -1,5 +1,7 @@
 import {
+  ConnectionQuality,
   ConnectionState,
+  DisconnectReason,
   LocalTrackPublication,
   LocalVideoTrack,
   RemoteAudioTrack,
@@ -56,7 +58,12 @@ export interface StreamView {
   allowMouse: boolean
   allowKeyboard: boolean
   hasAudio: boolean
+  /** Quem transmite está com o envio limitado (pela CPU ou pela internet). */
+  limit: SendLimit
 }
+
+export type NetQuality = 'excellent' | 'good' | 'poor' | 'lost' | 'unknown'
+export type SendLimit = 'cpu' | 'bandwidth' | ''
 
 /** Quem está controlando o meu computador (lado de quem transmite). */
 export interface Controller {
@@ -135,6 +142,15 @@ class Session {
   private lobby: Room | null = null
   private room: Room | null = null
   private lobbyRetry: ReturnType<typeof setTimeout> | null = null
+  /** Reconexão automática da sala (quando cai sem a pessoa ter saído). */
+  private roomRetry: ReturnType<typeof setTimeout> | null = null
+  private reconnectSince = 0
+  reconnectAttempt = $state(0)
+  /** Qualidade da conexão de cada pessoa na sala (inclusive a sua), medida pelo servidor. */
+  netQuality = $state<Record<string, NetQuality>>({})
+  /** Seu envio está limitado? (o mesmo aviso que seus amigos recebem). */
+  myLimit = $state<{ screen: SendLimit; camera: SendLimit }>({ screen: '', camera: '' })
+  private limitTimer: ReturnType<typeof setInterval> | null = null
   private videoPub: LocalTrackPublication | null = null
   private audioPub: LocalTrackPublication | null = null
   private camPub: LocalTrackPublication | null = null
@@ -156,6 +172,7 @@ class Session {
   private pendingRoom: string | null = null
 
   async init(): Promise<void> {
+    this.limitTimer ??= setInterval(() => void this.sampleLimits(), 3000)
     this.server = await kami.server.status()
     kami.server.onStatus((s) => {
       const wasRunning = this.server?.state === 'running'
@@ -457,7 +474,7 @@ class Session {
     await this.joinRoom(newRoomCode())
   }
 
-  async joinRoom(rawCode: string): Promise<void> {
+  async joinRoom(rawCode: string, opts: { carry?: boolean; reconnect?: boolean } = {}): Promise<void> {
     const code = rawCode.trim().toUpperCase()
     if (!ROOM_CODE_RE.test(code)) {
       ui.toast('Código de sala inválido', 'error')
@@ -465,8 +482,8 @@ class Session {
     }
     if (this.roomCode === code && this.roomState === 'connected') return
     // Trocar de sala não derruba sua transmissão/câmera: elas são republicadas na sala nova.
-    const carry = !!this.room && (this.sharing || this.cameraOn)
-    await this.leaveRoom({ keepMedia: carry })
+    const carry = opts.carry ?? (!!this.room && (this.sharing || this.cameraOn))
+    await this.leaveRoom({ keepMedia: carry, soft: opts.reconnect })
     this.roomCode = code
     this.roomState = 'connecting'
     this.roomError = ''
@@ -478,6 +495,9 @@ class Session {
         // Dynacast: pausa camadas do simulcast que nenhum amigo está recebendo (economiza GPU e upload).
         dynacast: true,
         disconnectOnPageLeave: true,
+        // Se a conexão cair, a tela/câmera continuam vivas para serem republicadas na reconexão
+        // (quando a pessoa para de propósito, o app mesmo encerra as faixas).
+        stopLocalTrackOnUnpublish: false,
         webAudioMix: { audioContext: this.audioContext() }
       })
       const rebuild = (): void => this.rebuildStreams()
@@ -495,6 +515,15 @@ class Session {
         .on(RoomEvent.ParticipantDisconnected, rebuild)
         .on(RoomEvent.ParticipantNameChanged, rebuild)
         .on(RoomEvent.ParticipantAttributesChanged, rebuild)
+        .on(RoomEvent.ConnectionQualityChanged, (q: ConnectionQuality, participant: Participant) => {
+          const map: Record<string, NetQuality> = {
+            [ConnectionQuality.Excellent]: 'excellent',
+            [ConnectionQuality.Good]: 'good',
+            [ConnectionQuality.Poor]: 'poor',
+            [ConnectionQuality.Lost]: 'lost'
+          }
+          this.netQuality = { ...this.netQuality, [participant.identity]: map[q] ?? 'unknown' }
+        })
         .on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
           if (topic === 'control') {
             if (!participant) return
@@ -514,24 +543,47 @@ class Session {
         })
         .on(RoomEvent.Reconnecting, () => (this.roomState = 'connecting'))
         .on(RoomEvent.Reconnected, () => (this.roomState = 'connected'))
-        .on(RoomEvent.Disconnected, () => {
+        .on(RoomEvent.Disconnected, (reason?: DisconnectReason) => {
           if (this.room !== room) return
-          void this.stopShare()
-          void this.stopCamera()
           this.room = null
-          this.roomState = 'error'
-          this.roomError = 'Você foi desconectado da sala'
           this.streams = []
           this.members = []
+          // Tirado de propósito (mesma conta em outro lugar / removido): não insiste.
+          if (reason === DisconnectReason.DUPLICATE_IDENTITY || reason === DisconnectReason.PARTICIPANT_REMOVED) {
+            void this.stopShare()
+            void this.stopCamera()
+            this.roomState = 'error'
+            this.roomError = 'Você foi desconectado da sala'
+            return
+          }
+          // Caiu: a transmissão/câmera continuam vivas e voltam sozinhas quando reconectar.
+          this.videoPub = null
+          this.audioPub = null
+          this.camPub = null
+          this.roomState = 'connecting'
+          this.roomError = ''
+          this.scheduleRoomRetry()
         })
       await room.connect(info.url, info.token, { autoSubscribe: true })
       this.room = room
       this.roomState = room.state === ConnectionState.Connected ? 'connected' : 'connecting'
       await room.localParticipant.setAttributes(this.myAttributes()).catch(() => undefined)
-      if (carry) await this.republish(room)
+      if (carry) await this.republish(room, !!opts.reconnect)
       this.rebuildStreams()
       await this.publishPresence()
+      if (opts.reconnect) {
+        if (!carry) ui.toast('Reconectado à sala', 'success', 2500)
+        this.reconnectAttempt = 0
+        this.reconnectSince = 0
+      }
     } catch (e) {
+      if (opts.reconnect && this.roomCode === code) {
+        // Ainda sem conexão: tenta de novo mais tarde, sem derrubar a transmissão.
+        this.room = null
+        this.roomState = 'connecting'
+        this.scheduleRoomRetry()
+        return
+      }
       this.roomState = 'error'
       this.roomError = (e as Error).message
       ui.toast(`Não foi possível entrar na sala: ${(e as Error).message}`, 'error', 6000)
@@ -543,7 +595,60 @@ class Session {
   }
 
   /** Publica de novo, numa sala nova, as faixas que já estavam sendo capturadas. */
-  private async republish(room: Room): Promise<void> {
+  /** Lê se o envio da tela/câmera está limitado pela CPU ou pela internet e avisa a sala. */
+  private async sampleLimits(): Promise<void> {
+    const room = this.room
+    if (!room) return
+    const reason = async (pub: LocalTrackPublication | null): Promise<SendLimit> => {
+      const track = pub?.videoTrack
+      if (!track) return ''
+      const report = await track.getRTCStatsReport().catch(() => undefined)
+      if (!report) return ''
+      // Camada que mais está enviando (no simulcast há várias).
+      let best: { w: number; r: string } | null = null
+      report.forEach((s: Record<string, unknown>) => {
+        if (s.type !== 'outbound-rtp' || s.kind !== 'video') return
+        const w = Number(s.frameWidth ?? 0)
+        if (!best || w > best.w) best = { w, r: String(s.qualityLimitationReason ?? 'none') }
+      })
+      const r = (best as { w: number; r: string } | null)?.r
+      return r === 'cpu' || r === 'bandwidth' ? r : ''
+    }
+    const screen = await reason(this.videoPub)
+    const camera = await reason(this.camPub)
+    if (screen === this.myLimit.screen && camera === this.myLimit.camera) return
+    this.myLimit = { screen, camera }
+    await room.localParticipant.setAttributes({ limit: screen, camLimit: camera }).catch(() => undefined)
+    this.rebuildStreams()
+  }
+
+  private scheduleRoomRetry(): void {
+    if (this.roomRetry) clearTimeout(this.roomRetry)
+    const code = this.roomCode
+    if (!code) return
+    const now = Date.now()
+    if (!this.reconnectSince) this.reconnectSince = now
+    // Desiste depois de 10 minutos sem conseguir.
+    if (now - this.reconnectSince > 10 * 60 * 1000) {
+      this.reconnectAttempt = 0
+      this.reconnectSince = 0
+      void this.stopShare()
+      void this.stopCamera()
+      this.roomState = 'error'
+      this.roomError = 'Não foi possível reconectar à sala'
+      return
+    }
+    const delays = [1000, 2000, 4000, 8000, 15000]
+    const delay = delays[this.reconnectAttempt] ?? 30000
+    this.reconnectAttempt++
+    this.roomRetry = setTimeout(() => {
+      this.roomRetry = null
+      if (this.roomCode !== code || this.room) return
+      void this.joinRoom(code, { carry: this.sharing || this.cameraOn, reconnect: true })
+    }, delay)
+  }
+
+  private async republish(room: Room, reconnected = false): Promise<void> {
     try {
       if (this.sharing && this.shareTrack) {
         this.videoPub = await this.publishScreenTrack(room, this.shareTrack)
@@ -551,13 +656,20 @@ class Session {
         await this.applyPrivacy()
       }
       if (this.cameraOn && this.camTrack) this.camPub = await this.publishCameraTrack(room, this.camTrack)
-      ui.toast(`Sua transmissão continua aqui na sala ${this.roomCode}`, 'success')
+      ui.toast(reconnected ? 'Reconectado — sua transmissão voltou' : `Sua transmissão continua aqui na sala ${this.roomCode}`, 'success')
     } catch (e) {
       ui.toast(`Não foi possível levar sua transmissão: ${(e as Error).message}`, 'error', 6000)
     }
   }
 
-  async leaveRoom(opts: { keepMedia?: boolean } = {}): Promise<void> {
+  /** soft = troca interna (reconexão): mantém a tela da sala e as janelas flutuantes. */
+  async leaveRoom(opts: { keepMedia?: boolean; soft?: boolean } = {}): Promise<void> {
+    if (!opts.soft) {
+      if (this.roomRetry) clearTimeout(this.roomRetry)
+      this.roomRetry = null
+      this.reconnectAttempt = 0
+      this.reconnectSince = 0
+    }
     if (opts.keepMedia) {
       // As publicações pertencem à sala antiga; as faixas de mídia continuam vivas.
       this.videoPub = null
@@ -574,13 +686,15 @@ class Session {
     this.audioTracks.clear()
     this.streams = []
     this.members = []
-    this.roomCode = null
-    this.roomState = 'idle'
-    this.overlays = {}
+    if (!opts.soft) {
+      this.roomCode = null
+      this.roomState = 'idle'
+      this.overlays = {}
+      this.popouts = {}
+    }
     if (Object.keys(this.controllers).length) kami.control.release()
     this.controllers = {}
     this.control = null
-    this.popouts = {}
     await room?.disconnect(!opts.keepMedia)
     await this.publishPresence()
   }
@@ -696,7 +810,8 @@ class Session {
         allowDraw: settings.value.drawing.allowOnMyScreen,
         allowMouse: false,
         allowKeyboard: false,
-        hasAudio: !!this.audioPub
+        hasAudio: !!this.audioPub,
+        limit: this.myLimit.screen
       })
     }
     if (this.cameraOn && this.camPub?.videoTrack && showOwn) {
@@ -712,7 +827,8 @@ class Session {
         allowDraw: false,
         allowMouse: false,
         allowKeyboard: false,
-        hasAudio: false
+        hasAudio: false,
+        limit: this.myLimit.camera
       })
     }
     const members: { identity: string; name: string }[] = [{ identity: room.localParticipant.identity, name: myName }]
@@ -736,6 +852,7 @@ class Session {
           allowDraw: isScreen && p.attributes.allowDraw === '1',
           allowMouse: isScreen && p.attributes.allowMouse === '1',
           allowKeyboard: isScreen && p.attributes.allowKeyboard === '1',
+          limit: ((isScreen ? p.attributes.limit : p.attributes.camLimit) ?? '') as SendLimit,
           hasAudio: isScreen && hasAudio
         })
       }
@@ -981,6 +1098,11 @@ class Session {
         () => settings.value.camera.fx,
         (msg) => ui.toast(msg, 'error', 6000)
       )
+      // Faixa cortada/duplicada na lateral ao abrir (defeito de algumas câmeras): reabre sozinho.
+      fxProc.onGlitch = () => {
+        ui.toast('A câmera abriu com uma faixa bugada na lateral — reabrindo…', 'info', 4000)
+        void fxProc.reopen(() => this.openCamera()).catch(() => undefined)
+      }
       this.camFx = fxProc
       this.cameraFrozen = false
       const track = fxProc.track
@@ -1028,6 +1150,17 @@ class Session {
     track?.stop()
     this.rebuildStreams()
     await this.publishPresence()
+  }
+
+  /** Fecha e abre a câmera de novo sem tirar a transmissão do ar (corrige imagem bugada). */
+  async reopenCamera(): Promise<void> {
+    if (!this.camFx) return
+    try {
+      await this.camFx.reopen(() => this.openCamera())
+      ui.toast('Câmera reaberta', 'success', 2000)
+    } catch (e) {
+      ui.toast(`Não foi possível reabrir a câmera: ${(e as Error).message}`, 'error', 5000)
+    }
   }
 
   /** Congela/descongela a imagem da câmera (os amigos veem o último quadro parado). */

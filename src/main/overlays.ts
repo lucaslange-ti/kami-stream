@@ -7,6 +7,8 @@ import type { DrawConfig, DrawMessage, OverlayOptions, OverlayState, Region, Sha
 // ───────────── Sobreposições de transmissões (janelas abertas pela interface) ─────────────
 
 const overlays = new Map<string, BrowserWindow>()
+/** Posição de cada sobreposição (por pessoa + tipo), para reabrir no mesmo lugar. */
+const boundsByFrame = new Map<string, Rectangle>()
 let overlaysLocked = false
 let overlaysVisible = true
 let notify: (state: OverlayState) => void = () => undefined
@@ -20,9 +22,9 @@ export function overlayState(): OverlayState {
 }
 
 /** Opções para janelas abertas com window.open('…', 'kami-overlay-…'). */
-export function overlayWindowOptions(): Electron.BrowserWindowConstructorOptions {
+export function overlayWindowOptions(frameName = ''): Electron.BrowserWindowConstructorOptions {
   const o = settings.get().overlay
-  const b = o.bounds
+  const b = boundsByFrame.get(frameName) ?? o.bounds
   const area = screen.getPrimaryDisplay().workArea
   const width = b?.width ?? 640
   const height = b?.height ?? 360
@@ -62,13 +64,23 @@ export function attachOverlayWindow(win: BrowserWindow, frameName: string): void
 
   let saveTimer: NodeJS.Timeout | null = null
   const saveBounds = (): void => {
+    // Na memória na hora (a janela pode fechar a qualquer momento); no disco com atraso.
+    if (!win.isDestroyed()) boundsByFrame.set(frameName, win.getBounds())
     if (saveTimer) clearTimeout(saveTimer)
     saveTimer = setTimeout(() => {
-      if (!win.isDestroyed()) settings.update({ overlay: { bounds: win.getBounds() } })
+      if (win.isDestroyed()) return
+      boundsByFrame.set(frameName, win.getBounds())
+      settings.update({ overlay: { bounds: win.getBounds() } })
     }, 600)
   }
   win.on('moved', saveBounds)
   win.on('resized', saveBounds)
+  win.on('move', saveBounds)
+  win.on('resize', saveBounds)
+  // Fechou (ex.: a transmissão acabou): guarda a posição para reabrir no mesmo lugar.
+  win.on('close', () => {
+    if (!win.isDestroyed()) boundsByFrame.set(frameName, win.getBounds())
+  })
   win.on('closed', () => {
     overlays.delete(frameName)
   })
@@ -87,6 +99,7 @@ export function updateOverlay(frameName: string, opts: OverlayOptions): void {
   if (opts.position) {
     const [w, h] = win.getSize()
     win.setBounds({ x: Math.round(opts.position[0]), y: Math.round(opts.position[1]), width: w, height: h })
+    boundsByFrame.set(frameName, win.getBounds())
   }
   if (opts.locked !== undefined) setOverlaysLocked(opts.locked)
 }
@@ -122,7 +135,8 @@ export function applyOverlaySettings(): void {
 const popouts = new Set<BrowserWindow>()
 
 /** Opções para janelas abertas com window.open('…', 'kami-window-…'). */
-export function popoutWindowOptions(icon: string): Electron.BrowserWindowConstructorOptions {
+export function popoutWindowOptions(icon: string, frameName = ''): Electron.BrowserWindowConstructorOptions {
+  const saved = boundsByFrame.get(frameName)
   const area = screen.getPrimaryDisplay().workArea
   const width = Math.min(1280, area.width - 80)
   const height = Math.min(760, area.height - 80)
@@ -133,6 +147,7 @@ export function popoutWindowOptions(icon: string): Electron.BrowserWindowConstru
     height,
     x: area.x + Math.round((area.width - width) / 2) + offset,
     y: area.y + Math.round((area.height - height) / 2) + offset,
+    ...(saved ?? {}),
     minWidth: 320,
     minHeight: 200,
     frame: true,
@@ -148,8 +163,16 @@ export function popoutWindowOptions(icon: string): Electron.BrowserWindowConstru
   }
 }
 
-export function attachPopoutWindow(win: BrowserWindow): void {
+export function attachPopoutWindow(win: BrowserWindow, frameName = ''): void {
   popouts.add(win)
+  const remember = (): void => {
+    if (!win.isDestroyed() && !win.isMaximized() && !win.isFullScreen()) boundsByFrame.set(frameName, win.getBounds())
+  }
+  win.on('move', remember)
+  win.on('resize', remember)
+  win.on('close', () => {
+    if (!win.isDestroyed() && !win.isMaximized() && !win.isFullScreen()) boundsByFrame.set(frameName, win.getBounds())
+  })
   win.setMenu(null)
   win.setContentProtection(settings.get().app.hideFromCapture)
   win.on('closed', () => popouts.delete(win))

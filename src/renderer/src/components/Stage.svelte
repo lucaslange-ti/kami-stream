@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import Icon from './Icon.svelte'
   import Avatar from './Avatar.svelte'
   import StreamTile from './StreamTile.svelte'
@@ -6,8 +7,7 @@
   import { session } from '../lib/session.svelte'
   import { settings } from '../lib/settings.svelte'
   import { copyText, ui } from '../lib/ui.svelte'
-  import { pruneOverlays } from '../lib/overlay'
-  import { prunePopouts } from '../lib/popout'
+  import { forgetFloating, syncFloating } from '../lib/floating'
   import { buildJoinLink } from '../../../shared/types'
 
   let focusedKey = $state<string | null>(null)
@@ -17,15 +17,16 @@
   const others = $derived(focused ? streams.filter((s) => s.key !== focused.key) : streams)
 
   $effect(() => {
-    const keys = new Set(streams.map((s) => s.key))
-    pruneOverlays(keys)
-    prunePopouts(keys)
+    const list = streams
+    // Fecha/reabre sobreposições e janelas separadas conforme as transmissões somem/voltam
+    // (só reage à lista de transmissões, não às próprias janelas).
+    untrack(() => syncFloating(list))
+    if (focusedKey && !list.some((s) => s.key === focusedKey)) focusedKey = null
   })
 
-  // Saiu da sala: fecha as janelas separadas que ainda estiverem abertas.
+  // Saiu da sala de propósito: fecha as janelas flutuantes e esquece.
   $effect(() => () => {
-    prunePopouts(new Set())
-    if (focusedKey && !streams.some((s) => s.key === focusedKey)) focusedKey = null
+    forgetFloating()
   })
 
   function roomLink(): string {
@@ -52,7 +53,7 @@
         <Icon name="copy" size={14} />
       </button>
       {#if session.roomState === 'connecting'}
-        <span class="pill"><span class="dot warn"></span> Conectando…</span>
+        <span class="pill"><span class="dot warn"></span> {session.reconnectAttempt ? `Reconectando… (tentativa ${session.reconnectAttempt})` : 'Conectando…'}</span>
       {:else if session.roomState === 'error'}
         <span class="pill"><span class="dot err"></span> {session.roomError}</span>
         <button class="btn sm" onclick={() => session.joinRoom(session.roomCode ?? '')}>Tentar de novo</button>

@@ -3,10 +3,12 @@
   import StreamTile from './StreamTile.svelte'
   import { session } from '../lib/session.svelte'
   import { settings } from '../lib/settings.svelte'
+  import { streamSlot } from '../lib/floating'
 
   let { key, doc, onclose }: { key: string; doc: Document; onclose: () => void } = $props()
 
-  const view = $derived(session.streams.find((s) => s.key === key) ?? null)
+  // key = pessoa + tipo: se a transmissão for religada, a janela continua mostrando a nova.
+  const view = $derived(session.streams.find((s) => streamSlot(s) === key) ?? null)
 
   $effect(() => {
     doc.documentElement.style.setProperty('--accent', settings.value.profile.accent)

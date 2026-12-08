@@ -187,6 +187,14 @@ export function openOverlay(
   return true
 }
 
+/** Troca o vídeo de uma sobreposição aberta (a pessoa religou a transmissão). */
+export function updateOverlayTrack(key: string, track: MediaStreamTrack, mirror = false): void {
+  const o = open.get(frameNameFor(key))
+  if (!o || o.win.closed) return
+  o.video.srcObject = new MediaStream([track])
+  o.video.style.transform = mirror ? 'scaleX(-1)' : ''
+}
+
 export function setOverlayPrivacy(key: string, on: boolean): void {
   const o = open.get(frameNameFor(key))
   if (o && !o.win.closed) o.privacy.classList.toggle('on', on)

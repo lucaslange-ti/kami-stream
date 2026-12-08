@@ -249,16 +249,16 @@ function createMainWindow(): void {
 
   win.webContents.setWindowOpenHandler(({ frameName }) => {
     if (frameName.startsWith('kami-overlay')) {
-      return { action: 'allow', overrideBrowserWindowOptions: overlayWindowOptions() }
+      return { action: 'allow', overrideBrowserWindowOptions: overlayWindowOptions(frameName) }
     }
     if (frameName.startsWith('kami-window')) {
-      return { action: 'allow', overrideBrowserWindowOptions: popoutWindowOptions(iconPath()) }
+      return { action: 'allow', overrideBrowserWindowOptions: popoutWindowOptions(iconPath(), frameName) }
     }
     return { action: 'deny' }
   })
   win.webContents.on('did-create-window', (child, { frameName }) => {
     if (frameName.startsWith('kami-overlay')) attachOverlayWindow(child, frameName)
-    else if (frameName.startsWith('kami-window')) attachPopoutWindow(child)
+    else if (frameName.startsWith('kami-window')) attachPopoutWindow(child, frameName)
   })
   win.webContents.on('will-navigate', (e) => e.preventDefault())
 

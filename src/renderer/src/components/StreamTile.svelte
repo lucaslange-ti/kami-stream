@@ -3,14 +3,16 @@
   import DrawCanvas from './DrawCanvas.svelte'
   import StatsBadge from './StatsBadge.svelte'
   import ControlLayer from './ControlLayer.svelte'
+  import QualityBadge from './QualityBadge.svelte'
   import EmojiPicker from './EmojiPicker.svelte'
   import { EMOJI_BY_ID, emojiUrl } from '../../../shared/emojis'
   import { sortEmojis } from '../lib/emojis'
   import { session, type StreamView } from '../lib/session.svelte'
   import { settings } from '../lib/settings.svelte'
   import { ui } from '../lib/ui.svelte'
-  import { closeOverlay, openOverlay, setOverlayPrivacy } from '../lib/overlay'
-  import { closePopout, focusPopout, openPopout } from '../lib/popout'
+  import { setOverlayPrivacy } from '../lib/overlay'
+  import { focusPopout } from '../lib/popout'
+  import { closeStreamOverlay, closeStreamPopout, openStreamOverlay, openStreamPopout, streamSlot } from '../lib/floating'
 
   let {
     view,
@@ -61,9 +63,11 @@
   // null = segue a configuração "Mostrar estatísticas"; o botão sobrepõe a configuração neste tile.
   let statsOverride = $state<boolean | null>(null)
 
-  const inOverlay = $derived(!!session.overlays[view.key])
+  /** Identificação estável (pessoa + tipo): sobrevive a desligar/ligar a transmissão. */
+  const slot = $derived(streamSlot(view))
+  const inOverlay = $derived(!!session.overlays[slot])
   /** A transmissão foi para uma janela separada (e este é o tile que ficou no app). */
-  const inPopout = $derived(!popout && !!session.popouts[view.key])
+  const inPopout = $derived(!popout && !!session.popouts[slot])
   const elsewhere = $derived(inOverlay || inPopout)
   const showStats = $derived(statsOverride ?? settings.value.viewer.showStats)
   const canDraw = $derived(settings.value.drawing.enabled && view.allowDraw)
@@ -146,7 +150,7 @@
   })
 
   $effect(() => {
-    setOverlayPrivacy(view.key, view.muted)
+    setOverlayPrivacy(slot, view.muted)
   })
 
   $effect(() => {
@@ -159,35 +163,19 @@
 
   function toggleOverlay(): void {
     if (inOverlay) {
-      closeOverlay(view.key)
+      closeStreamOverlay(view)
       return
     }
-    const ok = openOverlay(
-      view.key,
-      view.track.mediaStreamTrack,
-      view.name,
-      () => {
-        session.overlays = { ...session.overlays, [view.key]: false }
-      },
-      view.mirror
-    )
-    if (ok) {
-      session.overlays = { ...session.overlays, [view.key]: true }
-      setOverlayPrivacy(view.key, view.muted)
-    } else ui.toast('Não foi possível abrir a sobreposição', 'error')
+    if (!openStreamOverlay(view)) ui.toast('Não foi possível abrir a sobreposição', 'error')
   }
 
   function togglePopout(): void {
     if (popout || inPopout) {
-      closePopout(view.key)
+      closeStreamPopout(view)
       return
     }
-    if (inOverlay) closeOverlay(view.key)
-    const ok = openPopout(view.key, () => {
-      session.popouts = { ...session.popouts, [view.key]: false }
-    })
-    if (ok) session.popouts = { ...session.popouts, [view.key]: true }
-    else ui.toast('Não foi possível abrir a janela separada', 'error')
+    if (inOverlay) closeStreamOverlay(view)
+    if (!openStreamPopout(view)) ui.toast('Não foi possível abrir a janela separada', 'error')
   }
 
   let lastVolume = 1
@@ -250,7 +238,7 @@
       <Icon name="external" size={28} stroke={1.5} />
       <span>Em janela separada</span>
       <div class="placeholder-actions">
-        <button class="btn sm" onclick={() => focusPopout(view.key)}>Mostrar janela</button>
+        <button class="btn sm" onclick={() => focusPopout(slot)}>Mostrar janela</button>
         <button class="btn sm" onclick={togglePopout}>Trazer de volta</button>
       </div>
     </div>
@@ -281,6 +269,7 @@
   <div class="label">
     {#if view.kind === 'camera'}<Icon name="video" size={13} />{:else if !view.isLocal}<span class="dot live"></span>{/if}
     <span class="name">{view.name}</span>
+    {#if !compact}<QualityBadge {view} />{/if}
   </div>
 
   {#if ctl && canControl}

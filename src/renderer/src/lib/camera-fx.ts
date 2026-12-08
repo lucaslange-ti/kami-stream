@@ -319,7 +319,6 @@ interface FaceBox {
 
 export class CameraProcessor {
   readonly track: MediaStreamTrack
-  private abort = new AbortController()
   private frozen = false
   private lastOut: VideoFrame | null = null
 
@@ -354,36 +353,141 @@ export class CameraProcessor {
   private view = { cx: 0.5, cy: 0.5, zoom: 1 }
   private auto = { r: 1, g: 1, b: 1, black: 0, white: 1, gamma: 1 }
 
+  // leitura da câmera (a fonte pode ser trocada sem mexer na faixa publicada)
+  private writer: WritableStreamDefaultWriter<VideoFrame>
+  private reader: ReadableStreamDefaultReader<VideoFrame> | null = null
+  private stopped = false
+  private reopening = false
+  private readonly onSourceEnded = (): void => {
+    if (!this.reopening) this.stop()
+  }
+
+  // faixa cortada/duplicada que algumas câmeras entregam ao abrir
+  private seamCanvas = canvas2d(192, 108, { willReadFrequently: true })
+  private seamHits = new Map<number, number>()
+  private openedAt = 0
+  private rawNo = 0
+  private glitchRetries = 0
+  /** A câmera abriu com a faixa bugada na lateral (quem usa decide reabrir). */
+  onGlitch: () => void = () => undefined
+
   constructor(
     private source: MediaStreamTrack,
     private getFx: () => CameraFx,
     private onAiError: (msg: string) => void = () => undefined
   ) {
-    const processor = new MediaStreamTrackProcessor<VideoFrame>({ track: source, maxBufferSize: 2 })
     const generator = new MediaStreamTrackGenerator<VideoFrame>({ kind: 'video' })
     generator.contentHint = 'motion'
     this.track = generator
-    const transform = new TransformStream<VideoFrame, VideoFrame>({
-      transform: (frame, controller) => {
-        let out: VideoFrame | null = null
-        try {
-          out = this.process(frame)
-        } catch (e) {
-          console.warn('[camera-fx]', e)
-        }
-        if (out === frame) {
-          controller.enqueue(frame)
-          return
-        }
-        frame.close()
-        if (out) controller.enqueue(out)
+    this.writer = generator.writable.getWriter()
+    this.attach(source)
+  }
+
+  private attach(src: MediaStreamTrack): void {
+    this.source = src
+    src.addEventListener('ended', this.onSourceEnded)
+    const reader = new MediaStreamTrackProcessor<VideoFrame>({ track: src, maxBufferSize: 2 }).readable.getReader()
+    this.reader = reader
+    this.openedAt = performance.now()
+    this.seamHits.clear()
+    void this.pump(reader)
+  }
+
+  private async pump(reader: ReadableStreamDefaultReader<VideoFrame>): Promise<void> {
+    while (!this.stopped && this.reader === reader) {
+      let res: ReadableStreamReadResult<VideoFrame>
+      try {
+        res = await reader.read()
+      } catch {
+        break
       }
-    })
-    processor.readable
-      .pipeThrough(transform, { signal: this.abort.signal })
-      .pipeTo(generator.writable, { signal: this.abort.signal })
-      .catch(() => undefined)
-    source.addEventListener('ended', () => generator.stop())
+      if (res.done) break
+      const frame = res.value
+      if (this.stopped || this.reader !== reader) {
+        frame.close()
+        break
+      }
+      let out: VideoFrame | null = null
+      try {
+        this.checkSeam(frame)
+        out = this.process(frame)
+      } catch (e) {
+        console.warn('[camera-fx]', e)
+      }
+      if (out !== frame) frame.close()
+      if (!out) continue
+      try {
+        await this.writer.write(out)
+      } catch {
+        break
+      }
+    }
+  }
+
+  /** Fecha a câmera e abre de novo (a faixa publicada continua a mesma; os amigos só veem uma pausa curta). */
+  async reopen(open: () => Promise<MediaStreamTrack>): Promise<void> {
+    if (this.stopped || this.reopening) return
+    this.reopening = true
+    try {
+      const old = this.source
+      old.removeEventListener('ended', this.onSourceEnded)
+      const oldReader = this.reader
+      this.reader = null
+      await oldReader?.cancel().catch(() => undefined)
+      old.stop()
+      // Fechar antes de abrir: reaproveitar a mesma captura manteria o defeito.
+      await new Promise((r) => setTimeout(r, 300))
+      const fresh = await open()
+      if (this.stopped) {
+        fresh.stop()
+        return
+      }
+      this.attach(fresh)
+    } finally {
+      this.reopening = false
+    }
+  }
+
+  /**
+   * Detecta a "emenda" que câmeras simples às vezes entregam ao abrir: uma linha vertical reta,
+   * de cima a baixo, perto de uma lateral, com um pedaço da imagem deslocado. Só nos primeiros
+   * segundos depois de abrir, e precisa aparecer em várias amostras no mesmo lugar.
+   */
+  private checkSeam(frame: VideoFrame): void {
+    this.rawNo++
+    if (this.glitchRetries >= 2 || this.rawNo % 8 !== 0 || performance.now() - this.openedAt > 12000) return
+    const W = 192
+    const H = Math.max(48, Math.round((W * frame.displayHeight) / Math.max(1, frame.displayWidth)))
+    const [c, ctx] = this.seamCanvas
+    fit(c, W, H)
+    ctx.drawImage(frame, 0, 0, W, H)
+    const d = ctx.getImageData(0, 0, W, H).data
+    const lum = new Float32Array(W * H)
+    for (let i = 0; i < W * H; i++) lum[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2]
+    const frac = new Float32Array(W)
+    for (let x = 1; x < W; x++) {
+      let n = 0
+      for (let y = 0; y < H; y++) if (Math.abs(lum[y * W + x] - lum[y * W + x - 1]) > 24) n++
+      frac[x] = n / H
+    }
+    const sorted = Array.from(frac).sort((a, b) => a - b)
+    const median = sorted[Math.floor(W / 2)]
+    let best = -1
+    for (let x = 2; x < W - 2; x++) {
+      const nearEdge = x < W * 0.22 || x > W * 0.78
+      if (!nearEdge) continue
+      if (best < 0 || frac[x] > frac[best]) best = x
+    }
+    if (best < 0 || frac[best] < 0.75 || frac[best] < median * 5 + 0.1) return
+    const bucket = best >> 1
+    const hits = (this.seamHits.get(bucket) ?? 0) + 1
+    this.seamHits.set(bucket, hits)
+    if (hits >= 3) {
+      this.glitchRetries++
+      this.seamHits.clear()
+      this.openedAt = performance.now()
+      this.onGlitch()
+    }
   }
 
   setFrozen(on: boolean): void {
@@ -413,7 +517,11 @@ export class CameraProcessor {
   }
 
   stop(): void {
-    this.abort.abort()
+    if (this.stopped) return
+    this.stopped = true
+    void this.reader?.cancel().catch(() => undefined)
+    this.reader = null
+    void this.writer.close().catch(() => undefined)
     this.track.stop()
     this.source.stop()
     this.lastOut?.close()

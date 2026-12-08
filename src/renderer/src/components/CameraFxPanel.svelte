@@ -125,6 +125,15 @@
         <button class="btn sm" class:on={fx.flipH} onclick={() => set({ flipH: !fx.flipH })}>Espelhar</button>
         <button class="btn sm" class:on={fx.flipV} onclick={() => set({ flipV: !fx.flipV })}>Virar ↕</button>
       </div>
+      {#if session.cameraOn}
+        <div class="ai-row">
+          <div>
+            <b>Reabrir câmera</b>
+            <p>Apareceu uma faixa cortada/duplicada numa lateral? Isso é um defeito de algumas câmeras ao abrir; reabrir resolve (o app tenta sozinho nos primeiros segundos).</p>
+          </div>
+          <button class="btn sm" onclick={() => session.reopenCamera()}><Icon name="refresh" size={14} /> Reabrir</button>
+        </div>
+      {/if}
       <h4>Recortar bordas</h4>
       {#each [['top', 'Cima'], ['bottom', 'Baixo'], ['left', 'Esquerda'], ['right', 'Direita']] as [side, label] (side)}
         {@const v = fx.crop[side as keyof CameraFx['crop']]}
