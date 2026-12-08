@@ -43,6 +43,16 @@
     <Icon name="video" size={large ? 18 : 16} />
     {#if large}<span class="hide-sm">{session.cameraOn ? 'Câmera ligada' : 'Câmera'}</span>{/if}
   </button>
+  <button
+    class="btn"
+    class:lg={large}
+    class:icon={true}
+    class:on={ui.cameraFxOpen}
+    title="Efeitos da câmera (zoom, fundo, filtros, ajustes, IA)"
+    onclick={() => (ui.cameraFxOpen = !ui.cameraFxOpen)}
+  >
+    <Icon name="sparkles" size={large ? 18 : 16} />
+  </button>
 {/snippet}
 
 {#if controllers.length}

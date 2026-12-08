@@ -3,6 +3,7 @@ out/
 dist/
 build/
 resources/bin/
+resources/mediapipe/
 native/KamiNative/bin/
 native/KamiNative/obj/
 *.log

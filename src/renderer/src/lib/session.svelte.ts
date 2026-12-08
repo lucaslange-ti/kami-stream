@@ -18,6 +18,7 @@ import { ui } from './ui.svelte'
 import { PcmBridge } from './pcm-audio'
 import { randomId } from './draw'
 import { cropTrack } from './crop'
+import { CameraProcessor } from './camera-fx'
 import {
   displayName,
   LOBBY_ROOM,
@@ -110,6 +111,8 @@ class Session {
   audioActive = $state(false)
   cameraOn = $state(false)
   cameraStarting = $state(false)
+  /** Câmera congelada (repete o último quadro para os amigos). */
+  cameraFrozen = $state(false)
   volumes = $state<Record<string, number>>({})
 
   // descoberta na rede local / Radmin
@@ -140,6 +143,8 @@ class Session {
   private shareTrack: MediaStreamTrack | null = null
   private shareCleanup: (() => void) | null = null
   private camTrack: MediaStreamTrack | null = null
+  /** Efeitos da câmera (enquadramento, fundo, filtros, IA) entre a câmera e a transmissão. */
+  private camFx: CameraProcessor | null = null
   private pcm: PcmBridge | null = null
   private lastSource: CaptureSource | null = null
   private audioEls = new Map<string, HTMLAudioElement>()
@@ -958,10 +963,18 @@ class Session {
         mst.stop()
         return
       }
-      const track = mst
+      const raw = mst
+      const fxProc = new CameraProcessor(
+        raw,
+        () => settings.value.camera.fx,
+        (msg) => ui.toast(msg, 'error', 6000)
+      )
+      this.camFx = fxProc
+      this.cameraFrozen = false
+      const track = fxProc.track
       this.camTrack = track
       this.camPub = await this.publishCameraTrack(this.room, track)
-      track.addEventListener('ended', () => {
+      raw.addEventListener('ended', () => {
         if (this.camTrack === track) void this.stopCamera()
       })
       this.cameraOn = true
@@ -977,6 +990,8 @@ class Session {
             : err.message
       ui.toast(`Não foi possível ligar a câmera: ${msg}`, 'error', 6000)
       if (!this.camPub) {
+        this.camFx?.stop()
+        this.camFx = null
         mst?.stop()
         this.camTrack = null
       }
@@ -988,8 +1003,12 @@ class Session {
   async stopCamera(): Promise<void> {
     const pub = this.camPub
     const track = this.camTrack
+    const fxProc = this.camFx
     this.camPub = null
     this.camTrack = null
+    this.camFx = null
+    this.cameraFrozen = false
+    fxProc?.stop()
     if (!pub && !this.cameraOn && !track) return
     this.cameraOn = false
     if (pub?.track && this.room) await this.room.localParticipant.unpublishTrack(pub.track, true).catch(() => undefined)
@@ -997,6 +1016,17 @@ class Session {
     track?.stop()
     this.rebuildStreams()
     await this.publishPresence()
+  }
+
+  /** Congela/descongela a imagem da câmera (os amigos veem o último quadro parado). */
+  setCameraFrozen(on: boolean): void {
+    this.camFx?.setFrozen(on)
+    this.cameraFrozen = !!this.camFx && on
+  }
+
+  /** Foto do quadro atual da câmera (já enquadrado), para as miniaturas de filtro. */
+  async cameraSnapshot(): Promise<string | null> {
+    return (await this.camFx?.snapshot()) ?? null
   }
 
   async toggleCamera(): Promise<void> {

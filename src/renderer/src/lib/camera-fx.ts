@@ -1,0 +1,749 @@
+import { FaceDetector, FilesetResolver, ImageSegmenter } from '@mediapipe/tasks-vision'
+import type { CameraFx } from '../../../shared/types'
+import { BACKGROUND_BY_ID, FILTER_BY_ID, loadCustomBackground, paintFill } from './camera-filters'
+
+// APIs do Chromium (Insertable Streams) ainda fora do lib.dom do TypeScript.
+declare class MediaStreamTrackProcessor<T> {
+  constructor(init: { track: MediaStreamTrack; maxBufferSize?: number })
+  readonly readable: ReadableStream<T>
+}
+declare class MediaStreamTrackGenerator<T> extends MediaStreamTrack {
+  constructor(init: { kind: 'video' | 'audio' })
+  readonly writable: WritableStream<T>
+}
+
+/**
+ * Efeitos da câmera, quadro a quadro, antes de transmitir:
+ *  1. enquadramento (recorte, zoom/posição, girar, espelhar) — com enquadramento automático pelo rosto (IA)
+ *  2. fundo desfocado ou trocado por imagem (segmentação de pessoa, IA)
+ *  3. suavizar pele (só na região do rosto quando ele é detectado)
+ *  4. aprimoramento automático (IA): exposição medida no rosto, balanço de branco, níveis + nitidez (WebGL)
+ *  5. filtro + ajustes de cor; vinheta e granulado
+ * Tudo neutro → o quadro passa direto, sem custo.
+ */
+
+// ───────────── IA (MediaPipe) ─────────────
+
+const ASSETS = 'kami-asset://mp'
+let visionPromise: Promise<{ segmenter: ImageSegmenter | null; face: FaceDetector | null }> | null = null
+
+async function createWithFallback<T>(make: (delegate: 'GPU' | 'CPU') => Promise<T>): Promise<T | null> {
+  try {
+    return await make('GPU')
+  } catch {
+    try {
+      return await make('CPU')
+    } catch (e) {
+      console.warn('[camera-fx] IA indisponível:', e)
+      return null
+    }
+  }
+}
+
+function vision(): Promise<{ segmenter: ImageSegmenter | null; face: FaceDetector | null }> {
+  visionPromise ??= (async () => {
+    const fileset = await FilesetResolver.forVisionTasks(`${ASSETS}/wasm`)
+    const segmenter = await createWithFallback((delegate) =>
+      ImageSegmenter.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: `${ASSETS}/models/selfie_segmenter.tflite`, delegate },
+        runningMode: 'VIDEO',
+        outputConfidenceMasks: true,
+        outputCategoryMask: false
+      })
+    )
+    const face = await createWithFallback((delegate) =>
+      FaceDetector.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: `${ASSETS}/models/blaze_face_short_range.tflite`, delegate },
+        runningMode: 'VIDEO',
+        minDetectionConfidence: 0.5
+      })
+    )
+    return { segmenter, face }
+  })().catch((e) => {
+    console.warn('[camera-fx] falha ao carregar a IA:', e)
+    visionPromise = null
+    return { segmenter: null, face: null }
+  })
+  return visionPromise
+}
+
+// ───────────── passe WebGL: aprimoramento automático + nitidez ─────────────
+
+const VERT = `#version 300 es
+in vec2 p; out vec2 uv;
+void main() { uv = vec2((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5); gl_Position = vec4(p, 0.0, 1.0); }`
+
+const FRAG = `#version 300 es
+precision highp float;
+in vec2 uv; out vec4 o;
+uniform sampler2D tex; uniform vec2 px;
+uniform vec3 gain; uniform float black; uniform float white; uniform float gamma; uniform float sharp;
+void main() {
+  vec3 c = texture(tex, uv).rgb;
+  if (sharp > 0.0) {
+    vec3 b = (texture(tex, uv + vec2(px.x, 0.0)).rgb + texture(tex, uv - vec2(px.x, 0.0)).rgb +
+              texture(tex, uv + vec2(0.0, px.y)).rgb + texture(tex, uv - vec2(0.0, px.y)).rgb) * 0.25;
+    c = c + (c - b) * sharp;
+  }
+  c = c * gain;
+  c = clamp((c - black) / max(0.05, white - black), 0.0, 1.0);
+  c = pow(c, vec3(gamma));
+  o = vec4(c, 1.0);
+}`
+
+class GlPass {
+  readonly canvas = new OffscreenCanvas(2, 2)
+  private gl: WebGL2RenderingContext
+  private prog: WebGLProgram
+  private tex: WebGLTexture
+  private u: Record<string, WebGLUniformLocation | null> = {}
+
+  constructor() {
+    const gl = this.canvas.getContext('webgl2', { premultipliedAlpha: false, preserveDrawingBuffer: true })
+    if (!gl) throw new Error('WebGL2 indisponível')
+    this.gl = gl
+    const sh = (type: number, src: string): WebGLShader => {
+      const s = gl.createShader(type)!
+      gl.shaderSource(s, src)
+      gl.compileShader(s)
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) ?? 'shader')
+      return s
+    }
+    const prog = gl.createProgram()!
+    gl.attachShader(prog, sh(gl.VERTEX_SHADER, VERT))
+    gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FRAG))
+    gl.linkProgram(prog)
+    this.prog = prog
+    gl.useProgram(prog)
+    const buf = gl.createBuffer()
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf)
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
+    const loc = gl.getAttribLocation(prog, 'p')
+    gl.enableVertexAttribArray(loc)
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0)
+    this.tex = gl.createTexture()!
+    gl.bindTexture(gl.TEXTURE_2D, this.tex)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+    for (const n of ['tex', 'px', 'gain', 'black', 'white', 'gamma', 'sharp']) this.u[n] = gl.getUniformLocation(prog, n)
+  }
+
+  run(src: OffscreenCanvas, p: { gain: [number, number, number]; black: number; white: number; gamma: number; sharp: number }): OffscreenCanvas {
+    const gl = this.gl
+    if (this.canvas.width !== src.width || this.canvas.height !== src.height) {
+      this.canvas.width = src.width
+      this.canvas.height = src.height
+    }
+    gl.viewport(0, 0, src.width, src.height)
+    gl.useProgram(this.prog)
+    gl.bindTexture(gl.TEXTURE_2D, this.tex)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src)
+    gl.uniform1i(this.u.tex, 0)
+    gl.uniform2f(this.u.px, 1 / src.width, 1 / src.height)
+    gl.uniform3f(this.u.gain, ...p.gain)
+    gl.uniform1f(this.u.black, p.black)
+    gl.uniform1f(this.u.white, p.white)
+    gl.uniform1f(this.u.gamma, p.gamma)
+    gl.uniform1f(this.u.sharp, p.sharp)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    return this.canvas
+  }
+}
+
+// ───────────── utilidades ─────────────
+
+const even = (n: number): number => Math.max(2, Math.round(n / 2) * 2)
+const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v))
+const ema = (prev: number, next: number, k: number): number => prev + (next - prev) * k
+
+type Ctx = OffscreenCanvasRenderingContext2D
+
+function canvas2d(w = 2, h = 2, opts?: CanvasRenderingContext2DSettings): [OffscreenCanvas, Ctx] {
+  const c = new OffscreenCanvas(w, h)
+  return [c, c.getContext('2d', opts) as Ctx]
+}
+
+function fit(c: OffscreenCanvas, w: number, h: number): void {
+  if (c.width !== w || c.height !== h) {
+    c.width = w
+    c.height = h
+  }
+}
+
+/** Tudo neutro: o quadro pode passar direto. */
+function isNeutral(fx: CameraFx): boolean {
+  const c = fx.crop
+  return (
+    fx.zoom <= 1.001 &&
+    !fx.rotate &&
+    !fx.flipH &&
+    !fx.flipV &&
+    !c.top &&
+    !c.bottom &&
+    !c.left &&
+    !c.right &&
+    fx.background === 'none' &&
+    (fx.filter === 'none' || fx.filterStrength <= 0) &&
+    fx.brightness === 1 &&
+    fx.contrast === 1 &&
+    fx.saturation === 1 &&
+    !fx.hue &&
+    !fx.warmth &&
+    !fx.sharpness &&
+    !fx.vignette &&
+    !fx.grain &&
+    !fx.smoothSkin &&
+    !fx.autoEnhance &&
+    !fx.autoFrame
+  )
+}
+
+interface FaceBox {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+// ───────────── processador ─────────────
+
+export class CameraProcessor {
+  readonly track: MediaStreamTrack
+  private abort = new AbortController()
+  private frozen = false
+  private lastOut: VideoFrame | null = null
+
+  // canvases das etapas
+  private frame = canvas2d()
+  private person = canvas2d()
+  private comp = canvas2d()
+  private out = canvas2d()
+  private mask = canvas2d(256, 256)
+  /** Cópia reduzida do quadro para a segmentação (a máscara sai do mesmo tamanho). */
+  private segInput = canvas2d(256, 144)
+  private small = canvas2d(64, 36, { willReadFrequently: true })
+  private pixel = canvas2d()
+  private grain: OffscreenCanvas | null = null
+  private gl: GlPass | null = null
+  private glFailed = false
+
+  // IA
+  private ai: { segmenter: ImageSegmenter | null; face: FaceDetector | null } | null = null
+  private aiLoading = false
+  private faceRaw: FaceBox | null = null // em coordenadas normalizadas do quadro original
+  private faceSeen = 0
+  private frameNo = 0
+  private lastTs = 0
+  private maskData: ImageData | null = null
+  private segEvery = 1
+  private bgCache: { key: string; canvas: OffscreenCanvas } | null = null
+  private customBg: ImageBitmap | null = null
+  private customBgSrc: string | null = null
+
+  // estado suavizado
+  private view = { cx: 0.5, cy: 0.5, zoom: 1 }
+  private auto = { r: 1, g: 1, b: 1, black: 0, white: 1, gamma: 1 }
+
+  constructor(
+    private source: MediaStreamTrack,
+    private getFx: () => CameraFx,
+    private onAiError: (msg: string) => void = () => undefined
+  ) {
+    const processor = new MediaStreamTrackProcessor<VideoFrame>({ track: source, maxBufferSize: 2 })
+    const generator = new MediaStreamTrackGenerator<VideoFrame>({ kind: 'video' })
+    generator.contentHint = 'motion'
+    this.track = generator
+    const transform = new TransformStream<VideoFrame, VideoFrame>({
+      transform: (frame, controller) => {
+        let out: VideoFrame | null = null
+        try {
+          out = this.process(frame)
+        } catch (e) {
+          console.warn('[camera-fx]', e)
+        }
+        if (out === frame) {
+          controller.enqueue(frame)
+          return
+        }
+        frame.close()
+        if (out) controller.enqueue(out)
+      }
+    })
+    processor.readable
+      .pipeThrough(transform, { signal: this.abort.signal })
+      .pipeTo(generator.writable, { signal: this.abort.signal })
+      .catch(() => undefined)
+    source.addEventListener('ended', () => generator.stop())
+  }
+
+  setFrozen(on: boolean): void {
+    this.frozen = on
+    if (!on) {
+      this.lastOut?.close()
+      this.lastOut = null
+    }
+  }
+
+  get isFrozen(): boolean {
+    return this.frozen
+  }
+
+  /** Foto do último quadro já enquadrado (miniaturas dos filtros no painel). */
+  async snapshot(): Promise<string | null> {
+    const c = this.frame[0]
+    if (c.width < 8) return null
+    const [s, ctx] = canvas2d(240, Math.round((240 * c.height) / c.width))
+    ctx.drawImage(c, 0, 0, s.width, s.height)
+    const blob = await s.convertToBlob({ type: 'image/jpeg', quality: 0.8 })
+    return await new Promise((resolve) => {
+      const r = new FileReader()
+      r.onload = () => resolve(r.result as string)
+      r.readAsDataURL(blob)
+    })
+  }
+
+  stop(): void {
+    this.abort.abort()
+    this.track.stop()
+    this.source.stop()
+    this.lastOut?.close()
+    this.lastOut = null
+  }
+
+  private ensureAi(): void {
+    if (this.ai || this.aiLoading) return
+    this.aiLoading = true
+    void vision().then((v) => {
+      this.ai = v
+      this.aiLoading = false
+      if (!v.segmenter || !v.face) this.onAiError('Não foi possível carregar a IA da câmera neste computador')
+    })
+  }
+
+  private timestamp(frame: VideoFrame): number {
+    // MediaPipe exige tempo sempre crescente (ms).
+    const ts = Math.max(this.lastTs + 1, Math.round((frame.timestamp ?? performance.now() * 1000) / 1000))
+    this.lastTs = ts
+    return ts
+  }
+
+  private process(frame: VideoFrame): VideoFrame | null {
+    if (this.frozen && this.lastOut) {
+      return new VideoFrame(this.lastOut, { timestamp: frame.timestamp })
+    }
+    const fx = this.getFx()
+    if (isNeutral(fx)) {
+      if (this.frozen) {
+        this.lastOut = new VideoFrame(frame, { timestamp: frame.timestamp })
+      }
+      return frame
+    }
+    this.frameNo++
+    const needsAi = fx.background !== 'none' || fx.autoEnhance || fx.autoFrame || fx.smoothSkin > 0
+    if (needsAi) this.ensureAi()
+    const ts = this.timestamp(frame)
+
+    const srcW = frame.displayWidth
+    const srcH = frame.displayHeight
+
+    // ── rosto (IA), ~10 vezes por segundo ──
+    if (this.ai?.face && (fx.autoEnhance || fx.autoFrame || fx.smoothSkin > 0) && this.frameNo % 3 === 0) {
+      try {
+        const det = this.ai.face.detectForVideo(frame, ts)
+        const best = det.detections
+          .map((d) => d.boundingBox)
+          .filter((b): b is NonNullable<typeof b> => !!b)
+          .sort((a, b) => b.width * b.height - a.width * a.height)[0]
+        if (best) {
+          this.faceRaw = { x: best.originX / srcW, y: best.originY / srcH, w: best.width / srcW, h: best.height / srcH }
+          this.faceSeen = this.frameNo
+        } else if (this.frameNo - this.faceSeen > 45) this.faceRaw = null
+      } catch {
+        /* quadro descartado pela IA */
+      }
+    }
+
+    // ── 1. enquadramento ──
+    const c = fx.crop
+    const cl = clamp(c.left, 0, 0.45) * srcW
+    const cr = clamp(c.right, 0, 0.45) * srcW
+    const ct = clamp(c.top, 0, 0.45) * srcH
+    const cb = clamp(c.bottom, 0, 0.45) * srcH
+    const regionW = Math.max(16, srcW - cl - cr)
+    const regionH = Math.max(16, srcH - ct - cb)
+
+    let zoom = clamp(fx.zoom, 1, 4)
+    let cx = 0.5 + clamp(fx.panX, -1, 1) * 0.5
+    let cy = 0.5 + clamp(fx.panY, -1, 1) * 0.5
+    if (fx.autoFrame && this.faceRaw) {
+      // Rosto ocupando ~38% da altura, um pouco acima do centro.
+      const f = this.faceRaw
+      const faceH = (f.h * srcH) / regionH
+      zoom = clamp((0.38 / Math.max(0.05, faceH)) * zoom, 1, 3)
+      cx = ((f.x + f.w / 2) * srcW - cl) / regionW
+      cy = ((f.y + f.h * 0.6) * srcH - ct) / regionH
+    }
+    const k = fx.autoFrame ? 0.08 : 0.5
+    this.view.zoom = ema(this.view.zoom, zoom, k)
+    this.view.cx = ema(this.view.cx, cx, k)
+    this.view.cy = ema(this.view.cy, cy, k)
+    const sw = regionW / this.view.zoom
+    const sh = regionH / this.view.zoom
+    const sx = cl + clamp(this.view.cx * regionW - sw / 2, 0, regionW - sw)
+    const sy = ct + clamp(this.view.cy * regionH - sh / 2, 0, regionH - sh)
+
+    const rot = fx.rotate % 360
+    const sideways = rot === 90 || rot === 270
+    const W = even(sideways ? regionH : regionW)
+    const H = even(sideways ? regionW : regionH)
+    const [fc, fctx] = this.frame
+    fit(fc, W, H)
+    fctx.save()
+    fctx.translate(W / 2, H / 2)
+    fctx.rotate((rot * Math.PI) / 180)
+    fctx.scale(fx.flipH ? -1 : 1, fx.flipV ? -1 : 1)
+    const dw = sideways ? H : W
+    const dh = sideways ? W : H
+    fctx.drawImage(frame, sx, sy, sw, sh, -dw / 2, -dh / 2, dw, dh)
+    fctx.restore()
+
+    // Rosto nas coordenadas do quadro enquadrado (sem giro, aproximado).
+    let face: FaceBox | null = null
+    if (this.faceRaw && !sideways && !rot) {
+      const f = this.faceRaw
+      face = {
+        x: ((f.x * srcW - sx) / sw) * W,
+        y: ((f.y * srcH - sy) / sh) * H,
+        w: ((f.w * srcW) / sw) * W,
+        h: ((f.h * srcH) / sh) * H
+      }
+      if (fx.flipH) face.x = W - face.x - face.w
+      if (fx.flipV) face.y = H - face.y - face.h
+    }
+
+    // ── 2. fundo ──
+    let stage: OffscreenCanvas = fc
+    if (fx.background !== 'none' && this.ai?.segmenter) {
+      stage = this.composeBackground(fx, ts, W, H)
+    }
+
+    // ── 3. suavizar pele ──
+    if (fx.smoothSkin > 0) stage = this.smooth(stage, fx.smoothSkin, face, W, H)
+
+    // ── 4. aprimoramento automático + nitidez (WebGL) ──
+    if (fx.autoEnhance || fx.sharpness > 0) {
+      if (fx.autoEnhance && this.frameNo % 6 === 0) this.measure(stage, face)
+      const a = fx.autoEnhance ? this.auto : { r: 1, g: 1, b: 1, black: 0, white: 1, gamma: 1 }
+      const sharp = clamp(fx.sharpness, 0, 1) * 1.6 + (fx.autoEnhance ? 0.25 : 0)
+      const glOut = this.runGl(stage, { gain: [a.r, a.g, a.b], black: a.black, white: a.white, gamma: a.gamma, sharp })
+      if (glOut) stage = glOut
+    }
+
+    // ── 5. filtro + ajustes, vinheta, granulado ──
+    const [oc, octx] = this.out
+    fit(oc, W, H)
+    const filter = FILTER_BY_ID.get(fx.filter) ?? FILTER_BY_ID.get('none')!
+    const strength = clamp(fx.filterStrength, 0, 1)
+    const adj =
+      `brightness(${clamp(fx.brightness, 0.2, 2.5)}) contrast(${clamp(fx.contrast, 0.2, 2.5)}) ` +
+      `saturate(${clamp(fx.saturation, 0, 3)})` +
+      (fx.hue ? ` hue-rotate(${clamp(fx.hue, -180, 180)}deg)` : '')
+    octx.globalCompositeOperation = 'source-over'
+    octx.globalAlpha = 1
+    octx.filter = adj
+    octx.drawImage(stage, 0, 0, W, H)
+    if (filter.id !== 'none' && strength > 0) {
+      octx.globalAlpha = strength
+      octx.filter = `${filter.css} ${adj}`.trim()
+      octx.drawImage(stage, 0, 0, W, H)
+      octx.filter = 'none'
+      if (filter.glow) {
+        octx.globalCompositeOperation = 'screen'
+        octx.globalAlpha = filter.glow * strength
+        octx.filter = `blur(${Math.round(H / 90)}px)`
+        octx.drawImage(oc, 0, 0)
+        octx.filter = 'none'
+      }
+      for (const layer of filter.layers ?? []) {
+        octx.globalCompositeOperation = layer.blend
+        octx.globalAlpha = (layer.opacity ?? 1) * strength
+        paintFill(octx, layer.fill, W, H)
+      }
+      octx.globalCompositeOperation = 'source-over'
+      if (filter.pixel) {
+        const [pc, pctx] = this.pixel
+        const block = Math.max(2, Math.round(H * filter.pixel))
+        fit(pc, Math.max(2, Math.round(W / block)), Math.max(2, Math.round(H / block)))
+        pctx.drawImage(oc, 0, 0, pc.width, pc.height)
+        octx.imageSmoothingEnabled = false
+        octx.globalAlpha = strength
+        octx.drawImage(pc, 0, 0, W, H)
+        octx.imageSmoothingEnabled = true
+      }
+    }
+    octx.filter = 'none'
+    if (fx.warmth) {
+      octx.globalCompositeOperation = 'soft-light'
+      octx.globalAlpha = Math.min(1, Math.abs(fx.warmth)) * 0.55
+      octx.fillStyle = fx.warmth > 0 ? '#ff8a2a' : '#2a7dff'
+      octx.fillRect(0, 0, W, H)
+    }
+    if (fx.vignette > 0) {
+      octx.globalCompositeOperation = 'source-over'
+      octx.globalAlpha = 1
+      const r = Math.hypot(W, H) / 2
+      const g = octx.createRadialGradient(W / 2, H / 2, r * 0.35, W / 2, H / 2, r)
+      g.addColorStop(0, 'rgba(0,0,0,0)')
+      g.addColorStop(1, `rgba(0,0,0,${clamp(fx.vignette, 0, 1) * 0.85})`)
+      octx.fillStyle = g
+      octx.fillRect(0, 0, W, H)
+    }
+    if (fx.grain > 0) {
+      octx.globalCompositeOperation = 'overlay'
+      octx.globalAlpha = clamp(fx.grain, 0, 1) * 0.5
+      const noise = this.noise()
+      const ox = Math.floor(Math.random() * 256)
+      const oy = Math.floor(Math.random() * 256)
+      octx.fillStyle = octx.createPattern(noise, 'repeat')!
+      octx.translate(-ox, -oy)
+      octx.fillRect(ox, oy, W, H)
+      octx.setTransform(1, 0, 0, 1, 0, 0)
+    }
+    octx.globalCompositeOperation = 'source-over'
+    octx.globalAlpha = 1
+
+    const result = new VideoFrame(oc, { timestamp: frame.timestamp ?? 0 })
+    if (this.frozen) {
+      this.lastOut?.close()
+      this.lastOut = new VideoFrame(result, { timestamp: result.timestamp })
+    }
+    return result
+  }
+
+  private composeBackground(fx: CameraFx, ts: number, W: number, H: number): OffscreenCanvas {
+    const [fc] = this.frame
+    const seg = this.ai!.segmenter!
+    // Em PCs mais fracos a segmentação roda a cada 2 quadros (reaproveita a máscara).
+    if (!this.maskData || this.frameNo % this.segEvery === 0) {
+      const t0 = performance.now()
+      const [si, sictx] = this.segInput
+      fit(si, 256, Math.max(16, Math.round((256 * H) / W)))
+      sictx.drawImage(fc, 0, 0, si.width, si.height)
+      try {
+        seg.segmentForVideo(si, ts, (res) => {
+          const m = res.confidenceMasks?.[0]
+          if (!m) return
+          const data = m.getAsFloat32Array()
+          const mw = m.width
+          const mh = m.height
+          if (!this.maskData || this.maskData.width !== mw || this.maskData.height !== mh) this.maskData = new ImageData(mw, mh)
+          const px = this.maskData.data
+          for (let i = 0; i < data.length; i++) {
+            // Curva suave: corta o "chiado" das bordas sem deixar o contorno duro.
+            const v = clamp((data[i] - 0.25) / 0.5, 0, 1)
+            px[i * 4] = 255
+            px[i * 4 + 1] = 255
+            px[i * 4 + 2] = 255
+            px[i * 4 + 3] = v * 255
+          }
+        })
+      } catch {
+        /* quadro descartado */
+      }
+      const took = performance.now() - t0
+      this.segEvery = took > 22 ? 2 : 1
+    }
+    const [mc, mctx] = this.mask
+    if (this.maskData) {
+      fit(mc, this.maskData.width, this.maskData.height)
+      mctx.putImageData(this.maskData, 0, 0)
+    }
+
+    // Pessoa recortada.
+    const [pc, pctx] = this.person
+    fit(pc, W, H)
+    pctx.globalCompositeOperation = 'source-over'
+    pctx.clearRect(0, 0, W, H)
+    pctx.drawImage(fc, 0, 0)
+    pctx.globalCompositeOperation = 'destination-in'
+    pctx.filter = `blur(${Math.max(1, Math.round(H / 360))}px)`
+    pctx.drawImage(mc, 0, 0, W, H)
+    pctx.filter = 'none'
+    pctx.globalCompositeOperation = 'source-over'
+
+    // Fundo + pessoa por cima.
+    const [cc, cctx] = this.comp
+    fit(cc, W, H)
+    if (fx.background === 'blur') {
+      const b = clamp(fx.blur, 2, 40) * (H / 720)
+      cctx.filter = `blur(${b}px)`
+      // Desenha um pouco maior para as bordas do desfoque não escurecerem.
+      cctx.drawImage(fc, -b * 2, -b * 2, W + b * 4, H + b * 4)
+      cctx.filter = 'none'
+    } else {
+      cctx.drawImage(this.backgroundImage(fx.bgImage, W, H), 0, 0)
+    }
+    cctx.drawImage(pc, 0, 0)
+    return cc
+  }
+
+  private backgroundImage(id: string, W: number, H: number): OffscreenCanvas {
+    const custom = id === 'custom' ? loadCustomBackground() : null
+    if (custom && custom !== this.customBgSrc) {
+      this.customBgSrc = custom
+      void fetch(custom)
+        .then((r) => r.blob())
+        .then((b) => createImageBitmap(b))
+        .then((bmp) => {
+          this.customBg?.close()
+          this.customBg = bmp
+          this.bgCache = null
+        })
+        .catch(() => undefined)
+    }
+    const key = `${custom && this.customBg ? 'custom' : id}:${W}x${H}`
+    if (this.bgCache?.key === key) return this.bgCache.canvas
+    const [c, ctx] = canvas2d(W, H)
+    if (custom && this.customBg) {
+      // "cover": preenche tudo mantendo a proporção.
+      const s = Math.max(W / this.customBg.width, H / this.customBg.height)
+      const w = this.customBg.width * s
+      const h = this.customBg.height * s
+      ctx.drawImage(this.customBg, (W - w) / 2, (H - h) / 2, w, h)
+    } else {
+      const preset = BACKGROUND_BY_ID.get(id) ?? BACKGROUND_BY_ID.get('aurora')!
+      paintFill(ctx, preset.fill, W, H)
+      if (preset.extra) paintFill(ctx, preset.extra, W, H)
+    }
+    this.bgCache = { key, canvas: c }
+    return c
+  }
+
+  private smooth(src: OffscreenCanvas, amount: number, face: FaceBox | null, W: number, H: number): OffscreenCanvas {
+    const [cc, cctx] = this.comp
+    if (src !== cc) {
+      fit(cc, W, H)
+      cctx.drawImage(src, 0, 0)
+    }
+    cctx.save()
+    if (face) {
+      // Só no rosto (elipse um pouco maior que a caixa detectada).
+      cctx.beginPath()
+      cctx.ellipse(face.x + face.w / 2, face.y + face.h * 0.45, face.w * 0.75, face.h * 0.85, 0, 0, Math.PI * 2)
+      cctx.clip()
+    }
+    cctx.globalAlpha = clamp(amount, 0, 1) * 0.6
+    cctx.filter = `blur(${Math.max(1.5, H / 260)}px)`
+    cctx.drawImage(src === cc ? cc : src, 0, 0)
+    cctx.restore()
+    cctx.filter = 'none'
+    cctx.globalAlpha = 1
+    return cc
+  }
+
+  /** Estatísticas para o aprimoramento automático (exposição no rosto, balanço de branco, níveis). */
+  private measure(src: OffscreenCanvas, face: FaceBox | null): void {
+    const [s, sctx] = this.small
+    const sw = 64
+    const shh = Math.max(16, Math.round((64 * src.height) / src.width))
+    fit(s, sw, shh)
+    sctx.drawImage(src, 0, 0, sw, shh)
+    const d = sctx.getImageData(0, 0, sw, shh).data
+    const hist = new Uint32Array(256)
+    let rs = 0
+    let gs = 0
+    let bs = 0
+    let n = 0
+    for (let i = 0; i < d.length; i += 4) {
+      const l = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2])
+      hist[l]++
+      if (l > 30 && l < 225) {
+        rs += d[i]
+        gs += d[i + 1]
+        bs += d[i + 2]
+        n++
+      }
+    }
+    const total = d.length / 4
+    const pct = (p: number): number => {
+      let acc = 0
+      for (let i = 0; i < 256; i++) {
+        acc += hist[i]
+        if (acc >= total * p) return i / 255
+      }
+      return 1
+    }
+    const black = clamp(pct(0.01), 0, 0.12) * 0.8
+    const white = clamp(pct(0.99), 0.7, 1) + (1 - clamp(pct(0.99), 0.7, 1)) * 0.2
+
+    // Luminância de referência: o rosto, se houver.
+    let ref = 0
+    let refN = 0
+    const fx0 = face ? Math.floor((face.x / src.width) * sw) : 0
+    const fx1 = face ? Math.ceil(((face.x + face.w) / src.width) * sw) : sw
+    const fy0 = face ? Math.floor((face.y / src.height) * shh) : 0
+    const fy1 = face ? Math.ceil(((face.y + face.h) / src.height) * shh) : shh
+    for (let y = clamp(fy0, 0, shh - 1); y < clamp(fy1, 1, shh); y++) {
+      for (let x = clamp(fx0, 0, sw - 1); x < clamp(fx1, 1, sw); x++) {
+        const i = (y * sw + x) * 4
+        ref += (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255
+        refN++
+      }
+    }
+    const lum = refN ? ref / refN : 0.5
+    const norm = clamp((lum - black) / Math.max(0.05, white - black), 0.02, 0.98)
+    const target = face ? 0.56 : 0.5
+    const gamma = clamp(Math.log(target) / Math.log(norm), 0.55, 1.5)
+
+    // Balanço de branco (mundo cinza), com força moderada.
+    let r = 1
+    let g = 1
+    let b = 1
+    if (n > 20) {
+      const mr = rs / n
+      const mg = gs / n
+      const mb = bs / n
+      const gray = (mr + mg + mb) / 3
+      r = clamp(1 + (gray / mr - 1) * 0.6, 0.85, 1.2)
+      g = clamp(1 + (gray / mg - 1) * 0.6, 0.85, 1.2)
+      b = clamp(1 + (gray / mb - 1) * 0.6, 0.85, 1.2)
+    }
+    const k = 0.2
+    this.auto = {
+      r: ema(this.auto.r, r, k),
+      g: ema(this.auto.g, g, k),
+      b: ema(this.auto.b, b, k),
+      black: ema(this.auto.black, black, k),
+      white: ema(this.auto.white, white, k),
+      gamma: ema(this.auto.gamma, gamma, k)
+    }
+  }
+
+  private runGl(src: OffscreenCanvas, p: Parameters<GlPass['run']>[1]): OffscreenCanvas | null {
+    if (this.glFailed) return null
+    try {
+      this.gl ??= new GlPass()
+      return this.gl.run(src, p)
+    } catch (e) {
+      console.warn('[camera-fx] WebGL indisponível:', e)
+      this.glFailed = true
+      return null
+    }
+  }
+
+  private noise(): OffscreenCanvas {
+    if (this.grain) return this.grain
+    const [c, ctx] = canvas2d(256, 256)
+    const img = ctx.createImageData(256, 256)
+    for (let i = 0; i < img.data.length; i += 4) {
+      const v = 128 + (Math.random() - 0.5) * 255
+      img.data[i] = img.data[i + 1] = img.data[i + 2] = v
+      img.data[i + 3] = 255
+    }
+    ctx.putImageData(img, 0, 0)
+    this.grain = c
+    return c
+  }
+}

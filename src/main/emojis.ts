@@ -1,6 +1,6 @@
 import { app, net, protocol } from 'electron'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, normalize, sep } from 'node:path'
 import { EMOJI_BY_FILE, EMOJI_CDN, EMOJIS } from '../shared/emojis'
 
 /**
@@ -10,12 +10,32 @@ import { EMOJI_BY_FILE, EMOJI_CDN, EMOJIS } from '../shared/emojis'
  */
 
 export const EMOJI_SCHEME = 'kami-emoji'
+/** Arquivos de IA da câmera (MediaPipe): kami-asset://mp/<caminho dentro de resources/mediapipe>. */
+export const ASSET_SCHEME = 'kami-asset'
 
-/** Precisa rodar antes do app ficar pronto. */
+/** Precisa rodar antes do app ficar pronto (registra todos os protocolos internos de uma vez). */
 export function registerEmojiScheme(): void {
+  const privileges = { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true }
   protocol.registerSchemesAsPrivileged([
-    { scheme: EMOJI_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } }
+    { scheme: EMOJI_SCHEME, privileges },
+    { scheme: ASSET_SCHEME, privileges }
   ])
+}
+
+const ASSET_TYPES: Record<string, string> = { js: 'text/javascript', wasm: 'application/wasm', tflite: 'application/octet-stream' }
+
+export function handleAssetProtocol(): void {
+  const root = app.isPackaged ? join(process.resourcesPath, 'mediapipe') : join(app.getAppPath(), 'resources', 'mediapipe')
+  protocol.handle(ASSET_SCHEME, (req) => {
+    const rel = decodeURIComponent(new URL(req.url).pathname).replace(/^\/+/, '')
+    const path = normalize(join(root, rel))
+    // Nada fora da pasta (evita "../").
+    if (!path.startsWith(root + sep) || !existsSync(path)) return new Response('não encontrado', { status: 404 })
+    const ext = path.split('.').pop() ?? ''
+    return new Response(new Uint8Array(readFileSync(path)), {
+      headers: { 'Content-Type': ASSET_TYPES[ext] ?? 'application/octet-stream', 'Access-Control-Allow-Origin': '*' }
+    })
+  })
 }
 
 const cacheDir = (): string => join(app.getPath('userData'), 'emoji-cache')

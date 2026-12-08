@@ -39,7 +39,7 @@ import {
   updateOverlay
 } from './overlays'
 import { installUpdateNow, startUpdater, updateReady } from './updater'
-import { handleEmojiProtocol, precacheEmojis, registerEmojiScheme } from './emojis'
+import { handleAssetProtocol, handleEmojiProtocol, precacheEmojis, registerEmojiScheme } from './emojis'
 import { applyControlInput, handleEscPress, onControlEscape, releaseControlInput, setControlActive } from './control'
 import {
   displayName,
@@ -612,6 +612,7 @@ app.whenReady().then(() => {
   })
 
   handleEmojiProtocol()
+  handleAssetProtocol()
   registerIpc()
   createMainWindow()
   createTray()

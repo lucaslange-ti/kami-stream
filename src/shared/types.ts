@@ -53,6 +53,69 @@ export interface Bounds {
   height: number
 }
 
+export type CameraBackground = 'none' | 'blur' | 'image'
+
+export interface CameraFx {
+  // enquadramento
+  zoom: number
+  panX: number
+  panY: number
+  rotate: 0 | 90 | 180 | 270
+  flipH: boolean
+  flipV: boolean
+  /** Recorte de cada borda (0 a 0,4 da imagem). */
+  crop: { top: number; bottom: number; left: number; right: number }
+  // fundo
+  background: CameraBackground
+  blur: number
+  /** Id de um fundo pronto (CAMERA_BACKGROUNDS) ou 'custom' (imagem escolhida pela pessoa). */
+  bgImage: string
+  // filtro
+  filter: string
+  filterStrength: number
+  // ajustes (1 = neutro para multiplicadores, 0 para os demais)
+  brightness: number
+  contrast: number
+  saturation: number
+  hue: number
+  warmth: number
+  sharpness: number
+  vignette: number
+  grain: number
+  smoothSkin: number
+  // IA
+  autoEnhance: boolean
+  autoFrame: boolean
+}
+
+export function defaultCameraFx(): CameraFx {
+  return {
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+    rotate: 0,
+    flipH: false,
+    flipV: false,
+    crop: { top: 0, bottom: 0, left: 0, right: 0 },
+    background: 'none',
+    blur: 12,
+    bgImage: 'aurora',
+    filter: 'none',
+    filterStrength: 1,
+    brightness: 1,
+    contrast: 1,
+    saturation: 1,
+    hue: 0,
+    warmth: 0,
+    sharpness: 0,
+    vignette: 0,
+    grain: 0,
+    smoothSkin: 0,
+    autoEnhance: false,
+    autoFrame: false
+  }
+}
+
 export interface Settings {
   profile: {
     name: string
@@ -92,6 +155,8 @@ export interface Settings {
     height: number
     fps: number
     mirror: boolean
+    /** Efeitos aplicados à câmera antes de transmitir (o que os amigos veem). */
+    fx: CameraFx
   }
   privacy: {
     autoEnabled: boolean
@@ -184,7 +249,7 @@ export function defaultSettings(): Settings {
       ignoreEnabled: true,
       ignoreApps: ['Discord.exe', 'DiscordPTB.exe', 'DiscordCanary.exe']
     },
-    camera: { deviceId: '', height: 720, fps: 30, mirror: true },
+    camera: { deviceId: '', height: 720, fps: 30, mirror: true, fx: defaultCameraFx() },
     privacy: { autoEnabled: true, apps: [], muteAudio: true },
     overlay: {
       opacity: 1,

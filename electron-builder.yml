@@ -15,6 +15,8 @@ extraResources:
       - livekit-server.exe
       - kami-native.exe
       - kami-native.exe.config
+  - from: resources/mediapipe
+    to: mediapipe
   - from: build/icon.png
     to: icon.png
 asarUnpack: []

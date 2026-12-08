@@ -397,6 +397,11 @@
         <Icon name="smile" size={15} />
       </button>
     {/if}
+    {#if view.isLocal && view.kind === 'camera'}
+      <button class="btn icon sm" class:on={ui.cameraFxOpen} title="Efeitos da câmera" onclick={() => (ui.cameraFxOpen = !ui.cameraFxOpen)}>
+        <Icon name="sparkles" size={15} />
+      </button>
+    {/if}
     {#if !compact}
       <button class="btn icon sm" class:on={showStats} title="Estatísticas" onclick={() => (statsOverride = !showStats)}>
         <Icon name="activity" size={15} />

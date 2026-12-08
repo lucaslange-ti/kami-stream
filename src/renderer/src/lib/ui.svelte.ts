@@ -24,6 +24,7 @@ class UiState {
   settingsOpen = $state(false)
   settingsSection = $state<SettingsSection>('profile')
   friendsOpen = $state(false)
+  cameraFxOpen = $state(false)
   toasts = $state<Toast[]>([])
   private nextId = 1
 

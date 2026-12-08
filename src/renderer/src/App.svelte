@@ -10,6 +10,7 @@
   import SourcePicker from './components/SourcePicker.svelte'
   import SettingsPanel from './components/settings/SettingsPanel.svelte'
   import Toasts from './components/Toasts.svelte'
+  import CameraFxPanel from './components/CameraFxPanel.svelte'
   import { kami } from './lib/api'
 
   let ready = $state(false)
@@ -75,6 +76,9 @@
   {/if}
   {#if ui.settingsOpen}
     <SettingsPanel />
+  {/if}
+  {#if ui.cameraFxOpen}
+    <CameraFxPanel />
   {/if}
   <Toasts />
 {/if}
