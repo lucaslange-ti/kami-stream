@@ -42,8 +42,9 @@ $psi.UseShellExecute = $false
 $psi.RedirectStandardInput = $true
 $psi.RedirectStandardOutput = $true
 $proc = [System.Diagnostics.Process]::Start($psi)
-$proc.StandardInput.Write("protocol=https`nhost=github.com`n`n")
-$proc.StandardInput.Close()
+$bytes = [System.Text.Encoding]::ASCII.GetBytes("protocol=https`nhost=github.com`n`n")
+$proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+$proc.StandardInput.BaseStream.Close()
 $cred = $proc.StandardOutput.ReadToEnd() -split "`r?`n"
 $proc.WaitForExit()
 $token = ($cred | Where-Object { $_ -like 'password=*' }) -replace '^password=', ''
