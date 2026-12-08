@@ -85,6 +85,16 @@ class SysClient {
     })
   }
 
+  /** Envia um comando sem esperar resposta (usado pelo controle remoto, muitas vezes por segundo). */
+  fire(cmd: string, arg = ''): void {
+    try {
+      this.ensure().stdin.write(`0 ${cmd} ${arg}
+`)
+    } catch {
+      /* auxiliar indisponível */
+    }
+  }
+
   dispose(): void {
     this.proc?.stdin.end()
     this.proc?.kill()
@@ -111,7 +121,10 @@ export const nativeSys = {
     sys.request<{ items: { hwnd: string; pid: number; exe: string }[] }>('windowProcesses', hwnds.join(',')),
   audioApps: () => sys.request<{ items: { pid: number; exe: string; name: string }[] }>('audioApps', String(process.pid)),
   processes: () => sys.request<{ items: { pid: number; exe: string }[] }>('processes'),
-  mouseHook: (on: boolean) => sys.request<{ on: boolean }>('mouseHook', on ? 'on' : 'off')
+  mouseHook: (on: boolean) => sys.request<{ on: boolean }>('mouseHook', on ? 'on' : 'off'),
+  escHook: (on: boolean) => sys.request<{ on: boolean }>('escHook', on ? 'on' : 'off'),
+  /** Controle remoto: ver RemoteInput.cs para o formato. */
+  input: (arg: string) => sys.fire('input', arg)
 }
 
 // ───────────── Captura de áudio ─────────────

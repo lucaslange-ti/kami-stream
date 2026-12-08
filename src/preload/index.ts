@@ -3,6 +3,7 @@ import type {
   AudioApp,
   CaptureSource,
   ConnectInfo,
+  ControlInput,
   DeepPartial,
   DrawConfig,
   DrawMessage,
@@ -82,6 +83,14 @@ const api = {
     suspend: (suspend: boolean): Promise<void> => ipcRenderer.invoke('hotkeys:suspend', suspend),
     onStatus: (cb: (s: Partial<Record<HotkeyAction, string>>) => void) => on('hotkeys:status', cb),
     onTrigger: (cb: (action: HotkeyAction) => void) => on('hotkey', cb)
+  },
+  control: {
+    /** Quem transmite: aplica uma entrada do controle remoto (já validada pela interface). */
+    input: (msg: ControlInput): void => ipcRenderer.send('control:input', msg),
+    release: (): void => ipcRenderer.send('control:release'),
+    /** Quem está controlando (para o aviso na tela e o Esc 3×); null = ninguém. */
+    setActive: (who: string | null): void => ipcRenderer.send('control:active', who),
+    onEscape: (cb: () => void) => on('control:escape', cb)
   },
   app: {
     info: (): Promise<{ version: string; pid: number }> => ipcRenderer.invoke('app:info'),

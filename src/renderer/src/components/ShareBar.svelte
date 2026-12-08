@@ -21,6 +21,10 @@
     }
   }
 
+  const controllers = $derived(Object.entries(session.controllers))
+  const what = (c: { mouse: boolean; keyboard: boolean }): string =>
+    c.mouse && c.keyboard ? 'seu mouse e teclado' : c.mouse ? 'seu mouse' : 'seu teclado'
+
   const tip = (label: string, action: keyof typeof hk): string =>
     hk[action].enabled && hk[action].accelerator ? `${label} (${hk[action].accelerator})` : label
 </script>
@@ -40,6 +44,19 @@
     {#if large}<span class="hide-sm">{session.cameraOn ? 'Câmera ligada' : 'Câmera'}</span>{/if}
   </button>
 {/snippet}
+
+{#if controllers.length}
+  <div class="controlbar" role="status">
+    <Icon name="alert" size={16} />
+    <span class="who">
+      {#each controllers as [id, c], i (id)}{i ? ' · ' : ''}<b>{c.name}</b> está controlando {what(c)}{/each}
+    </span>
+    <div class="grow"></div>
+    <button class="btn sm danger" onclick={() => session.revokeControl(undefined, undefined, 'Quem transmite encerrou o controle')}>
+      <Icon name="x" size={14} /> Parar controle
+    </button>
+  </div>
+{/if}
 
 <footer class="sharebar">
   {#if session.sharing}
@@ -88,6 +105,25 @@
 </footer>
 
 <style>
+  .controlbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0 16px 8px;
+    padding: 8px 8px 8px 14px;
+    border-radius: var(--r);
+    font-size: 13px;
+    color: #fde68a;
+    background: color-mix(in oklab, var(--warn) 16%, rgba(10, 10, 16, 0.8));
+    border: 1px solid color-mix(in oklab, var(--warn) 45%, transparent);
+    animation: fade-in 0.2s ease;
+  }
+  .who {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .sharebar {
     display: flex;
     align-items: center;

@@ -16,6 +16,7 @@ namespace KamiNative
         private static readonly object OutLock = new object();
         private static StreamWriter _stdout;
         private static MouseHook _mouseHook;
+        private static EscHook _escHook;
 
         /// <summary>Escreve uma linha JSON (respostas e eventos podem vir de threads diferentes).</summary>
         private static void Emit(string json)
@@ -40,6 +41,8 @@ namespace KamiNative
                 Emit("{\"id\":" + Json.Str(id) + (body.Length > 0 ? "," + body : "") + "}");
             }
             _mouseHook?.Stop();
+            _escHook?.Stop();
+            RemoteInput.ReleaseAll(); // app fechou: não deixa tecla/botão preso
         }
 
         private static string Handle(string cmd, string arg)
@@ -48,6 +51,18 @@ namespace KamiNative
             {
                 case "ping":
                     return "\"ok\":true";
+                case "escHook":
+                {
+                    // arg = "on" | "off". Cada Esc apertado chega como evento {"event":"esc"}.
+                    _escHook ??= new EscHook(() => Emit("{\"event\":\"esc\"}"));
+                    if (arg == "on") _escHook.Start();
+                    else _escHook.Stop();
+                    return "\"on\":" + Json.Bool(_escHook.Running);
+                }
+                case "input":
+                    // Controle remoto (ver RemoteInput.Handle). Resposta vazia: o app não espera por ela.
+                    RemoteInput.Handle(arg);
+                    return "";
                 case "mouseHook":
                 {
                     // arg = "on" | "off". Cliques chegam como eventos {"event":"click","x":..,"y":..}

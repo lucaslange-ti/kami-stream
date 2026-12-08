@@ -21,6 +21,12 @@
     const announce = (version: string): void =>
       ui.toast(`Versão ${version} baixada — será instalada quando você fechar o Kami Stream`, 'success', 8000)
     kami.app.onUpdateReady(announce)
+    // Quem transmite apertou (ou recebeu) Esc 3×: encerra o controle remoto de todos.
+    kami.control.onEscape(() => {
+      if (!Object.keys(session.controllers).length) return
+      session.revokeControl(undefined, undefined, 'O controle foi encerrado com Esc 3×')
+      ui.toast('Controle remoto encerrado (Esc 3×)', 'info', 3000)
+    })
     const pending = await kami.app.updateReady()
     if (pending) announce(pending)
   })
@@ -28,6 +34,12 @@
   // O processo principal só instala a atualização ao fechar se não estivermos numa sala.
   $effect(() => {
     kami.app.setInRoom(!!session.roomCode)
+  })
+
+  // Aviso na tela + Esc 3× enquanto alguém controla este computador.
+  $effect(() => {
+    const names = Object.values(session.controllers).map((c) => c.name)
+    kami.control.setActive(names.length ? names.join(', ') : null)
   })
 
   $effect(() => {

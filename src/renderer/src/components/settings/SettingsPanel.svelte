@@ -30,6 +30,7 @@
     { id: 'overlay', label: 'Sobreposição', icon: 'pip' },
     { id: 'viewer', label: 'Visualização', icon: 'eye' },
     { id: 'drawing', label: 'Desenho', icon: 'pen' },
+    { id: 'control', label: 'Controle remoto', icon: 'mouse' },
     { id: 'notifications', label: 'Notificações', icon: 'bell' },
     { id: 'hotkeys', label: 'Atalhos', icon: 'keyboard' },
     { id: 'app', label: 'Aplicativo', icon: 'app' }
@@ -472,6 +473,24 @@
               onchange={(e) => settings.set({ drawing: { fadeSeconds: Number((e.target as HTMLInputElement).value) } })}
             />
           </Row>
+        {:else if ui.settingsSection === 'control'}
+          <Row
+            label="Permitir que controlem meu mouse"
+            desc="Enquanto você transmite a tela, quem assiste pode mover e clicar com o seu mouse pelo botão do mouse na transmissão."
+          >
+            <Toggle checked={s.control.allowMouse} label="Controle do mouse" onchange={(v) => settings.set({ control: { allowMouse: v } })} />
+          </Row>
+          <Row
+            label="Permitir que controlem meu teclado"
+            desc="Quem assiste pode digitar e usar atalhos no seu computador pelo botão do teclado na transmissão."
+          >
+            <Toggle checked={s.control.allowKeyboard} label="Controle do teclado" onchange={(v) => settings.set({ control: { allowKeyboard: v } })} />
+          </Row>
+          <p class="note">
+            Sempre que alguém começar a controlar, aparece um aviso acima da barra de transmissão com o botão <b>Parar controle</b>.
+            Quem está controlando sai apertando <b>Esc 3 vezes seguidas</b>. O controle para sozinho quando a transmissão termina ou
+            a privacidade é ativada. Programas abertos como administrador não aceitam o controle remoto (limitação do Windows).
+          </p>
         {:else if ui.settingsSection === 'notifications'}
           <Row label="Quando um amigo começar a transmitir" desc="Clique na notificação para assistir na hora.">
             <Toggle checked={s.notifications.friendLive} label="Amigo ao vivo" onchange={(v) => settings.set({ notifications: { friendLive: v } })} />

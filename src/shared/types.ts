@@ -119,6 +119,11 @@ export interface Settings {
     color: string
     fadeSeconds: number
   }
+  /** Controle remoto: amigos podem mexer no mouse/teclado de quem transmite. */
+  control: {
+    allowMouse: boolean
+    allowKeyboard: boolean
+  }
   notifications: {
     friendOnline: boolean
     friendLive: boolean
@@ -186,6 +191,7 @@ export function defaultSettings(): Settings {
     },
     viewer: { buffer: 'smooth', showStats: false, showOwnPreview: true },
     drawing: { enabled: true, allowOnMyScreen: true, hostClickPing: false, color: '#f472b6', fadeSeconds: 4 },
+    control: { allowMouse: false, allowKeyboard: false },
     notifications: { friendOnline: false, friendLive: true },
     app: { mica: true, showFriends: true, lanDiscovery: true, hideFromCapture: false, closeToTray: true, startWithWindows: false },
     hotkeys: structuredClone(DEFAULT_HOTKEYS)
@@ -204,6 +210,32 @@ export type DeepPartial<T> = { [K in keyof T]?: T[K] extends object ? (T[K] exte
 export function resolveQuality(s: Settings): QualitySpec {
   return s.quality.preset === 'custom' ? s.quality.custom : QUALITY_PRESETS[s.quality.preset]
 }
+
+// ───────────── controle remoto ─────────────
+
+export type ControlKind = 'mouse' | 'keyboard'
+
+/**
+ * Mensagens do controle remoto (canal de dados "control", sempre endereçadas a uma pessoa só).
+ * Coordenadas normalizadas de 0 a 1 dentro do vídeo transmitido.
+ */
+export type ControlMessage =
+  | { t: 'start'; kind: ControlKind }
+  | { t: 'stop'; kind?: ControlKind }
+  | { t: 'move'; x: number; y: number }
+  | { t: 'button'; x: number; y: number; b: 'left' | 'right' | 'middle'; down: boolean }
+  | { t: 'wheel'; x: number; y: number; dy: number; dx: number }
+  | { t: 'key'; code: string; down: boolean }
+  /** Quem transmite → quem controla: controle aceito, recusado ou encerrado. */
+  | { t: 'granted'; kind: ControlKind }
+  | { t: 'revoked'; kind?: ControlKind; reason?: string }
+
+/** Entrada já validada que a interface de quem transmite repassa ao processo principal. */
+export type ControlInput =
+  | { t: 'move'; x: number; y: number }
+  | { t: 'button'; x: number; y: number; b: 'left' | 'right' | 'middle'; down: boolean }
+  | { t: 'wheel'; x: number; y: number; dy: number; dx: number }
+  | { t: 'key'; code: string; down: boolean }
 
 // ───────────── IPC ─────────────
 

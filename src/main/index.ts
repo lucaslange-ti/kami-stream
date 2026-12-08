@@ -39,6 +39,7 @@ import {
   updateOverlay
 } from './overlays'
 import { installUpdateNow, startUpdater, updateReady } from './updater'
+import { applyControlInput, handleEscPress, onControlEscape, releaseControlInput, setControlActive } from './control'
 import {
   displayName,
   LOBBY_ROOM,
@@ -53,6 +54,7 @@ import {
   type DrawMessage,
   type HotkeyAction,
   type JoinLink,
+  type ControlInput,
   type OverlayOptions,
   type Region,
   type Settings,
@@ -213,7 +215,9 @@ discovery.on('invite', (inv: NearbyInvite) => {
 
 sys.onEvent = (msg) => {
   if (msg.event === 'click') void onHostClick(Number(msg.x), Number(msg.y))
+  else if (msg.event === 'esc') handleEscPress()
 }
+onControlEscape(() => send('control:escape'))
 
 function createMainWindow(): void {
   const s = settings.get()
@@ -496,6 +500,8 @@ function registerIpc(): void {
   })
   ipcMain.handle('share:stopped', () => {
     shareTarget = null
+    releaseControlInput()
+    setControlActive(null, null)
     isLive = false
     refreshTray()
     stopDrawTarget()
@@ -504,6 +510,9 @@ function registerIpc(): void {
     void updateClickHook()
   })
   ipcMain.on('draw:local', (_e, msg: DrawMessage) => sendToDrawLayer(msg))
+  ipcMain.on('control:input', (_e, msg: ControlInput) => void applyControlInput(shareTarget, msg))
+  ipcMain.on('control:release', () => releaseControlInput())
+  ipcMain.on('control:active', (_e, who: string | null) => setControlActive(shareTarget, who))
   ipcMain.handle('region:select', (_e, displayId: string) => selectRegion(displayId, mainWin))
   ipcMain.on('region:done', (_e, region: Region | null) => {
     const valid =

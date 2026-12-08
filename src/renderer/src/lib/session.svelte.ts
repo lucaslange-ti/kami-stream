@@ -24,6 +24,8 @@ import {
   resolveQuality,
   ROOM_CODE_RE,
   type CaptureSource,
+  type ControlKind,
+  type ControlMessage,
   type DrawMessage,
   type HotkeyAction,
   type JoinLink,
@@ -49,7 +51,25 @@ export interface StreamView {
   track: LocalVideoTrack | RemoteTrack
   muted: boolean
   allowDraw: boolean
+  /** Quem transmite permite controle remoto do mouse / teclado. */
+  allowMouse: boolean
+  allowKeyboard: boolean
   hasAudio: boolean
+}
+
+/** Quem está controlando o meu computador (lado de quem transmite). */
+export interface Controller {
+  name: string
+  mouse: boolean
+  keyboard: boolean
+}
+
+/** O computador que eu estou controlando (lado de quem assiste). Só um por vez. */
+export interface ControlTarget {
+  identity: string
+  name: string
+  mouse: boolean
+  keyboard: boolean
 }
 
 type ConnState = 'idle' | 'connecting' | 'connected' | 'error'
@@ -96,6 +116,8 @@ class Session {
   nearby = $state.raw<NearbyPeer[]>([])
   invites = $state.raw<NearbyInvite[]>([])
   overlays = $state<Record<string, boolean>>({})
+  controllers = $state<Record<string, Controller>>({})
+  control = $state<ControlTarget | null>(null)
   /** Transmissões abertas em janela separada. */
   popouts = $state<Record<string, boolean>>({})
 
@@ -215,6 +237,7 @@ class Session {
     this.serverKey = this.computeServerKey()
     let lastName = settings.value.profile.name
     let lastAllowDraw = settings.value.drawing.allowOnMyScreen
+    let lastControl = { ...settings.value.control }
     let lastBuffer = settings.value.viewer.buffer
     kami.settings.onChanged((s) => {
       const key = this.computeServerKey()
@@ -229,10 +252,15 @@ class Session {
       }
       if (s.drawing.allowOnMyScreen !== lastAllowDraw) {
         lastAllowDraw = s.drawing.allowOnMyScreen
-        void this.room?.localParticipant
-          .setAttributes({ allowDraw: s.drawing.allowOnMyScreen ? '1' : '0' })
-          .catch(() => undefined)
+        void this.room?.localParticipant.setAttributes(this.myAttributes()).catch(() => undefined)
         this.rebuildStreams()
+      }
+      if (s.control.allowMouse !== lastControl.allowMouse || s.control.allowKeyboard !== lastControl.allowKeyboard) {
+        lastControl = { ...s.control }
+        void this.room?.localParticipant.setAttributes(this.myAttributes()).catch(() => undefined)
+        // Desligou nas configurações: encerra na hora quem estiver controlando.
+        if (!s.control.allowMouse) this.revokeControl(undefined, 'mouse', 'O controle do mouse foi desativado')
+        if (!s.control.allowKeyboard) this.revokeControl(undefined, 'keyboard', 'O controle do teclado foi desativado')
       }
       if (s.viewer.buffer !== lastBuffer) {
         lastBuffer = s.viewer.buffer
@@ -462,7 +490,16 @@ class Session {
         .on(RoomEvent.ParticipantDisconnected, rebuild)
         .on(RoomEvent.ParticipantNameChanged, rebuild)
         .on(RoomEvent.ParticipantAttributesChanged, rebuild)
-        .on(RoomEvent.DataReceived, (payload, _p, _kind, topic) => {
+        .on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
+          if (topic === 'control') {
+            if (!participant) return
+            try {
+              this.receiveControl(JSON.parse(decoder.decode(payload)) as ControlMessage, participant)
+            } catch {
+              /* mensagem inválida */
+            }
+            return
+          }
           if (topic !== 'draw') return
           try {
             this.receiveDraw(JSON.parse(decoder.decode(payload)) as DrawMessage)
@@ -485,9 +522,7 @@ class Session {
       await room.connect(info.url, info.token, { autoSubscribe: true })
       this.room = room
       this.roomState = room.state === ConnectionState.Connected ? 'connected' : 'connecting'
-      await room.localParticipant
-        .setAttributes({ allowDraw: settings.value.drawing.allowOnMyScreen ? '1' : '0' })
-        .catch(() => undefined)
+      await room.localParticipant.setAttributes(this.myAttributes()).catch(() => undefined)
       if (carry) await this.republish(room)
       this.rebuildStreams()
       await this.publishPresence()
@@ -537,6 +572,9 @@ class Session {
     this.roomCode = null
     this.roomState = 'idle'
     this.overlays = {}
+    if (Object.keys(this.controllers).length) kami.control.release()
+    this.controllers = {}
+    this.control = null
     this.popouts = {}
     await room?.disconnect(!opts.keepMedia)
     await this.publishPresence()
@@ -651,6 +689,8 @@ class Session {
         track: this.videoPub.videoTrack,
         muted: this.privacy,
         allowDraw: settings.value.drawing.allowOnMyScreen,
+        allowMouse: false,
+        allowKeyboard: false,
         hasAudio: !!this.audioPub
       })
     }
@@ -665,6 +705,8 @@ class Session {
         track: this.camPub.videoTrack,
         muted: false,
         allowDraw: false,
+        allowMouse: false,
+        allowKeyboard: false,
         hasAudio: false
       })
     }
@@ -687,6 +729,8 @@ class Session {
           track: pub.track,
           muted: pub.isMuted,
           allowDraw: isScreen && p.attributes.allowDraw === '1',
+          allowMouse: isScreen && p.attributes.allowMouse === '1',
+          allowKeyboard: isScreen && p.attributes.allowKeyboard === '1',
           hasAudio: isScreen && hasAudio
         })
       }
@@ -695,6 +739,7 @@ class Session {
     list.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'screen' ? -1 : 1))
     this.streams = list
     this.members = members
+    this.pruneControl(room)
   }
 
   // ───────────── transmissão ─────────────
@@ -750,6 +795,9 @@ class Session {
 
       this.sharing = true
       this.shareSource = source
+      // Controle remoto só vale para tela inteira: trocou para uma janela → encerra quem estiver controlando.
+      if (source.kind !== 'screen') this.revokeControl(undefined, undefined, 'Só é possível controlar quando a tela inteira é compartilhada')
+      void room.localParticipant.setAttributes(this.myAttributes()).catch(() => undefined)
       this.lastSource = source
       this.privacyManual = false
       this.audioMuted = false
@@ -871,6 +919,8 @@ class Session {
     this.shareCleanup = null
     this.shareRaw = null
     this.shareTrack = null
+    this.revokeControl(undefined, undefined, 'A transmissão terminou')
+    void this.room?.localParticipant.setAttributes(this.myAttributes()).catch(() => undefined)
     await kami.share.stopped()
     this.rebuildStreams()
     await this.publishPresence()
@@ -1022,6 +1072,152 @@ class Session {
 
   newDrawId(): string {
     return randomId()
+  }
+
+  // ───────────── controle remoto ─────────────
+
+  /** O controle remoto só é oferecido quando a tela inteira está sendo transmitida (nunca uma janela/app). */
+  private get controlScreen(): boolean {
+    return this.sharing && this.shareSource?.kind === 'screen'
+  }
+
+  private myAttributes(): Record<string, string> {
+    const c = settings.value.control
+    return {
+      allowDraw: settings.value.drawing.allowOnMyScreen ? '1' : '0',
+      allowMouse: c.allowMouse && this.controlScreen ? '1' : '0',
+      allowKeyboard: c.allowKeyboard && this.controlScreen ? '1' : '0'
+    }
+  }
+
+  private sendControl(to: string, msg: ControlMessage, reliable = true): void {
+    void this.room?.localParticipant
+      .publishData(encoder.encode(JSON.stringify(msg)), { reliable, topic: 'control', destinationIdentities: [to] })
+      .catch(() => undefined)
+  }
+
+  /** Quem assiste: pede para controlar o mouse ou o teclado de quem transmite. */
+  startControl(identity: string, name: string, kind: ControlKind): void {
+    if (this.control && this.control.identity !== identity) this.stopControl()
+    const cur = this.control ?? { identity, name, mouse: false, keyboard: false }
+    this.control = { ...cur, [kind]: true }
+    this.sendControl(identity, { t: 'start', kind })
+  }
+
+  /** Quem assiste: larga o controle (de um tipo ou de tudo). */
+  stopControl(kind?: ControlKind): void {
+    const c = this.control
+    if (!c) return
+    this.sendControl(c.identity, { t: 'stop', kind })
+    const next = kind ? { ...c, [kind]: false } : { ...c, mouse: false, keyboard: false }
+    this.control = next.mouse || next.keyboard ? next : null
+  }
+
+  /** Quem assiste: envia um movimento/clique/tecla. Movimentos vão pelo canal rápido (sem reenvio). */
+  sendControlInput(msg: Extract<ControlMessage, { t: 'move' | 'button' | 'wheel' | 'key' }>): void {
+    const c = this.control
+    if (!c) return
+    if (msg.t === 'key' ? !c.keyboard : !c.mouse) return
+    this.sendControl(c.identity, msg, msg.t !== 'move')
+  }
+
+  /** Quem transmite: encerra o controle de alguém (ou de todos). */
+  revokeControl(identity?: string, kind?: ControlKind, reason?: string): void {
+    const next = { ...this.controllers }
+    let changed = false
+    for (const [id, c] of Object.entries(this.controllers)) {
+      if (identity && id !== identity) continue
+      const after = kind ? { ...c, [kind]: false } : { ...c, mouse: false, keyboard: false }
+      if (after.mouse === c.mouse && after.keyboard === c.keyboard) continue
+      changed = true
+      this.sendControl(id, { t: 'revoked', kind, reason })
+      if (after.mouse || after.keyboard) next[id] = after
+      else delete next[id]
+    }
+    if (!changed) return
+    this.controllers = next
+    kami.control.release()
+  }
+
+  private receiveControl(msg: ControlMessage, from: RemoteParticipant): void {
+    const id = from.identity
+    const name = displayName(from.name)
+    const c = settings.value.control
+    switch (msg.t) {
+      // ── lado de quem transmite ──
+      case 'start': {
+        const kind: ControlKind = msg.kind === 'keyboard' ? 'keyboard' : 'mouse'
+        const allowed = kind === 'mouse' ? c.allowMouse : c.allowKeyboard
+        if (!this.controlScreen || !allowed) {
+          this.sendControl(id, {
+            t: 'revoked',
+            kind,
+            reason: !this.sharing
+              ? 'Não há tela sendo transmitida'
+              : !this.controlScreen
+                ? 'Só é possível controlar quando a tela inteira é compartilhada'
+                : `O controle do ${kind === 'mouse' ? 'mouse' : 'teclado'} está desativado`
+          })
+          return
+        }
+        const prev = this.controllers[id] ?? { name, mouse: false, keyboard: false }
+        this.controllers = { ...this.controllers, [id]: { ...prev, name, [kind]: true } }
+        this.sendControl(id, { t: 'granted', kind })
+        if (!prev[kind]) ui.toast(`${name} está controlando seu ${kind === 'mouse' ? 'mouse' : 'teclado'}`, 'info', 5000)
+        return
+      }
+      case 'stop': {
+        const prev = this.controllers[id]
+        if (!prev) return
+        const after = msg.kind ? { ...prev, [msg.kind]: false } : { ...prev, mouse: false, keyboard: false }
+        const next = { ...this.controllers }
+        if (after.mouse || after.keyboard) next[id] = after
+        else delete next[id]
+        this.controllers = next
+        kami.control.release()
+        return
+      }
+      case 'move':
+      case 'button':
+      case 'wheel':
+      case 'key': {
+        const ctl = this.controllers[id]
+        if (!ctl || !this.controlScreen || this.privacy) return
+        if (msg.t === 'key' ? !ctl.keyboard || !c.allowKeyboard : !ctl.mouse || !c.allowMouse) return
+        kami.control.input(msg)
+        return
+      }
+      // ── lado de quem controla ──
+      case 'granted':
+        if (this.control?.identity === id) {
+          ui.toast(`Controlando o ${msg.kind === 'mouse' ? 'mouse' : 'teclado'} de ${name} — aperte Esc 3× para sair`, 'success', 5000)
+        }
+        return
+      case 'revoked': {
+        const cur = this.control
+        if (!cur || cur.identity !== id) return
+        const next = msg.kind ? { ...cur, [msg.kind]: false } : { ...cur, mouse: false, keyboard: false }
+        this.control = next.mouse || next.keyboard ? next : null
+        ui.toast(msg.reason ?? `${name} encerrou o controle`, 'info', 5000)
+        return
+      }
+    }
+  }
+
+  /** Remove controles de quem saiu da sala / parou de transmitir. */
+  private pruneControl(room: Room): void {
+    const gone = Object.keys(this.controllers).filter((id) => !room.remoteParticipants.has(id))
+    if (gone.length) {
+      const next = { ...this.controllers }
+      for (const id of gone) delete next[id]
+      this.controllers = next
+      kami.control.release()
+    }
+    const c = this.control
+    if (c && !this.streams.some((s) => s.identity === c.identity && s.kind === 'screen' && !s.isLocal)) {
+      this.control = null
+      ui.toast(`A transmissão de ${c.name} terminou — controle remoto encerrado`, 'info', 4000)
+    }
   }
 }
 

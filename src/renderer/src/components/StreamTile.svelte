@@ -2,6 +2,7 @@
   import Icon from './Icon.svelte'
   import DrawCanvas from './DrawCanvas.svelte'
   import StatsBadge from './StatsBadge.svelte'
+  import ControlLayer from './ControlLayer.svelte'
   import { session, type StreamView } from '../lib/session.svelte'
   import { settings } from '../lib/settings.svelte'
   import { ui } from '../lib/ui.svelte'
@@ -36,6 +37,65 @@
   const showStats = $derived(statsOverride ?? settings.value.viewer.showStats)
   const canDraw = $derived(settings.value.drawing.enabled && view.allowDraw)
   const volume = $derived(session.volumes[view.identity] ?? 1)
+
+  // ───── controle remoto (eu controlando quem transmite) ─────
+  const canControl = $derived(!view.isLocal && view.kind === 'screen' && !view.muted && !elsewhere)
+  const ctl = $derived(session.control?.identity === view.identity ? session.control : null)
+  const controllingMouse = $derived(!!ctl?.mouse && canControl)
+  const controllingKeyboard = $derived(!!ctl?.keyboard && canControl)
+
+  function toggleControl(kind: 'mouse' | 'keyboard'): void {
+    if (ctl?.[kind]) session.stopControl(kind)
+    else {
+      if (kind === 'mouse') drawing = false
+      session.startControl(view.identity, view.name, kind)
+    }
+  }
+
+  // Teclado: enquanto eu controlo, as teclas vão para quem transmite. Esc 3× seguidos encerra tudo
+  // (também vale só com o mouse), para ninguém ficar "preso" na tela do outro.
+  $effect(() => {
+    if (!ctl || !canControl || !tileEl) return
+    const win = tileEl.ownerDocument.defaultView
+    if (!win) return
+    const heldKeys = new Set<string>()
+    let escTimes: number[] = []
+    const releaseKeys = (): void => {
+      for (const code of heldKeys) session.sendControlInput({ t: 'key', code, down: false })
+      heldKeys.clear()
+    }
+    const onKey = (e: KeyboardEvent, down: boolean): void => {
+      if (down && e.code === 'Escape' && !e.repeat) {
+        const now = performance.now()
+        escTimes = [...escTimes.filter((t) => now - t < 1500), now]
+        if (escTimes.length >= 3) {
+          e.preventDefault()
+          e.stopPropagation()
+          releaseKeys()
+          session.stopControl()
+          ui.toast('Controle remoto encerrado (Esc 3×)', 'info', 3000)
+          return
+        }
+      }
+      if (!session.control?.keyboard) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (down) heldKeys.add(e.code)
+      else if (!heldKeys.delete(e.code)) return
+      session.sendControlInput({ t: 'key', code: e.code, down })
+    }
+    const keydown = (e: KeyboardEvent): void => onKey(e, true)
+    const keyup = (e: KeyboardEvent): void => onKey(e, false)
+    win.addEventListener('keydown', keydown, true)
+    win.addEventListener('keyup', keyup, true)
+    win.addEventListener('blur', releaseKeys)
+    return () => {
+      releaseKeys()
+      win.removeEventListener('keydown', keydown, true)
+      win.removeEventListener('keyup', keyup, true)
+      win.removeEventListener('blur', releaseKeys)
+    }
+  })
 
   $effect(() => {
     const el = videoEl
@@ -132,10 +192,10 @@
   class:compact
   class:focused
   class:popout
-  class:docked={drawing}
-  class:idle={!pointerActive && !overControls && !drawing}
+  class:docked={drawing || controllingMouse}
+  class:idle={!pointerActive && !overControls && !drawing && !controllingMouse}
   bind:this={tileEl}
-  ondblclick={() => !drawing && fullscreen()}
+  ondblclick={() => !drawing && !controllingMouse && fullscreen()}
   onpointermove={wake}
   onpointerdown={wake}
   onpointerleave={sleep}
@@ -164,6 +224,9 @@
     {#if !view.muted && view.kind === 'screen'}
       <DrawCanvas video={videoEl} target={view.identity} active={drawing} />
     {/if}
+    {#if controllingMouse}
+      <ControlLayer video={videoEl} />
+    {/if}
   {/if}
 
   {#if view.muted}
@@ -177,6 +240,13 @@
     {#if view.kind === 'camera'}<Icon name="video" size={13} />{:else if !view.isLocal}<span class="dot live"></span>{/if}
     <span class="name">{view.name}</span>
   </div>
+
+  {#if ctl && canControl}
+    <div class="control-badge" aria-live="polite">
+      Controlando {ctl.mouse && ctl.keyboard ? 'mouse e teclado' : ctl.mouse ? 'o mouse' : 'o teclado'} de {view.name} · aperte
+      <b>Esc 3×</b> para parar
+    </div>
+  {/if}
 
   {#if showStats && !compact && !elsewhere}
     <StatsBadge track={view.track} local={view.isLocal} />
@@ -226,9 +296,43 @@
         <Icon name="eraser" size={14} /> <span class="hint-text">Limpar meus</span>
       </button>
     {/if}
+    {#if ctl && canControl && !drawing}
+      <span class="drawing-hint" title="Aperte Esc 3 vezes seguidas para sair do controle">
+        <Icon name={ctl.keyboard ? 'keyboard' : 'mouse'} size={13} />
+        <span class="hint-text">Controlando {ctl.mouse && ctl.keyboard ? 'mouse e teclado' : ctl.mouse ? 'o mouse' : 'o teclado'} — Esc 3× para sair</span>
+      </span>
+    {/if}
     <div class="spacer"></div>
+    {#if canControl && !compact && view.allowMouse}
+      <button
+        class="btn icon sm"
+        class:on={controllingMouse}
+        title={controllingMouse ? 'Parar de controlar o mouse' : 'Controlar o mouse de ' + view.name}
+        onclick={() => toggleControl('mouse')}
+      >
+        <Icon name="mouse" size={15} />
+      </button>
+    {/if}
+    {#if canControl && !compact && view.allowKeyboard}
+      <button
+        class="btn icon sm"
+        class:on={controllingKeyboard}
+        title={controllingKeyboard ? 'Parar de controlar o teclado' : 'Controlar o teclado de ' + view.name}
+        onclick={() => toggleControl('keyboard')}
+      >
+        <Icon name="keyboard" size={15} />
+      </button>
+    {/if}
     {#if canDraw && !compact && !elsewhere && !view.muted}
-      <button class="btn icon sm" class:on={drawing} title="Desenhar na tela" onclick={() => (drawing = !drawing)}>
+      <button
+        class="btn icon sm"
+        class:on={drawing}
+        title="Desenhar na tela"
+        onclick={() => {
+          drawing = !drawing
+          if (drawing && ctl?.mouse) session.stopControl('mouse')
+        }}
+      >
         <Icon name="pen" size={15} />
       </button>
     {/if}
@@ -317,6 +421,29 @@
     text-align: center;
     padding: 16px;
     z-index: 2;
+  }
+  /* Aviso discreto, quase transparente, enquanto controlo o computador de quem transmite. */
+  .control-badge {
+    position: absolute;
+    z-index: 4;
+    top: 10px;
+    left: 50%;
+    transform: translateX(-50%);
+    max-width: calc(100% - 220px);
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: rgba(255, 255, 255, 0.85);
+    background: rgba(8, 8, 14, 0.32);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    opacity: 0.75;
+    pointer-events: none;
+  }
+  .control-badge b {
+    color: #fde68a;
   }
   .placeholder-actions {
     display: flex;

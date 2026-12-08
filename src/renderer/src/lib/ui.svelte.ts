@@ -8,6 +8,7 @@ export type SettingsSection =
   | 'overlay'
   | 'viewer'
   | 'drawing'
+  | 'control'
   | 'notifications'
   | 'hotkeys'
   | 'app'
