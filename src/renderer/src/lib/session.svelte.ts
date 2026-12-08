@@ -935,12 +935,24 @@ class Session {
 
   private async openCamera(): Promise<MediaStreamTrack> {
     const c = settings.value.camera
-    const video = (deviceId?: string): MediaTrackConstraints => ({
-      deviceId: deviceId ? { exact: deviceId } : undefined,
-      width: { ideal: Math.round((c.height * 16) / 9) },
-      height: { ideal: c.height },
-      frameRate: { ideal: c.fps, max: c.fps }
-    })
+    // Campo de visão amplo: modo 4:3 nativo (em câmeras simples o 16:9 é um corte do sensor).
+    const wide = !!c.fx?.wide
+    const video = (deviceId?: string): MediaTrackConstraints =>
+      wide
+        ? ({
+            deviceId: deviceId ? { exact: deviceId } : undefined,
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            aspectRatio: { ideal: 4 / 3 },
+            frameRate: { ideal: c.fps, max: c.fps },
+            resizeMode: 'none'
+          } as MediaTrackConstraints)
+        : {
+            deviceId: deviceId ? { exact: deviceId } : undefined,
+            width: { ideal: Math.round((c.height * 16) / 9) },
+            height: { ideal: c.height },
+            frameRate: { ideal: c.fps, max: c.fps }
+          }
     try {
       return (await navigator.mediaDevices.getUserMedia({ audio: false, video: video(c.deviceId || undefined) })).getVideoTracks()[0]
     } catch (e) {

@@ -83,6 +83,12 @@ export interface CameraFx {
   vignette: number
   grain: number
   smoothSkin: number
+  /** Redutor de chuvisco (ruído de câmeras simples/pouca luz), 0 a 1. */
+  denoise: number
+  /** Modo pouca luz: clareia, aprimora e reduz o chuvisco. */
+  lowLight: boolean
+  /** Campo de visão amplo: usa o modo 4:3 nativo da câmera (mostra mais em cima e embaixo). */
+  wide: boolean
   // IA
   autoEnhance: boolean
   autoFrame: boolean
@@ -111,6 +117,9 @@ export function defaultCameraFx(): CameraFx {
     vignette: 0,
     grain: 0,
     smoothSkin: 0,
+    denoise: 0,
+    lowLight: false,
+    wide: false,
     autoEnhance: false,
     autoFrame: false
   }

@@ -73,7 +73,44 @@ const VERT = `#version 300 es
 in vec2 p; out vec2 uv;
 void main() { uv = vec2((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5); gl_Position = vec4(p, 0.0, 1.0); }`
 
-const FRAG = `#version 300 es
+/**
+ * Para desenhar numa textura (framebuffer): sem inverter o eixo Y, assim a linha 0 da textura
+ * continua sendo o topo da imagem, igual às texturas enviadas do canvas.
+ */
+const VERT_FBO = `#version 300 es
+in vec2 p; out vec2 uv;
+void main() { uv = vec2((p.x + 1.0) * 0.5, (p.y + 1.0) * 0.5); gl_Position = vec4(p, 0.0, 1.0); }`
+
+/** Redutor de chuvisco: suavização que preserva bordas + média no tempo só onde nada se mexeu. */
+const DENOISE = `#version 300 es
+precision highp float;
+in vec2 uv; out vec4 o;
+uniform sampler2D cur; uniform sampler2D hist; uniform vec2 px; uniform float strength; uniform float hasHist;
+void main() {
+  vec3 c = texture(cur, uv).rgb;
+  float sig = 0.05 + 0.09 * strength;
+  vec3 acc = c; float wsum = 1.0;
+  for (int dx = -2; dx <= 2; dx++) {
+    for (int dy = -2; dy <= 2; dy++) {
+      if (dx == 0 && dy == 0) continue;
+      vec3 s = texture(cur, uv + vec2(float(dx), float(dy)) * px).rgb;
+      float d = distance(s, c);
+      float w = exp(-(d * d) / (2.0 * sig * sig)) * exp(-float(dx * dx + dy * dy) / 4.5);
+      acc += s * w; wsum += w;
+    }
+  }
+  vec3 sp = mix(c, acc / wsum, strength);
+  if (hasHist > 0.5) {
+    vec3 h = texture(hist, uv).rgb;
+    float diff = distance(sp, h);
+    // Diferença pequena = chuvisco (mistura muito com o quadro anterior); grande = movimento (usa o atual).
+    float k = strength * 0.88 * (1.0 - smoothstep(0.025, 0.11, diff));
+    sp = mix(sp, h, k);
+  }
+  o = vec4(sp, 1.0);
+}`
+
+const COLOR = `#version 300 es
 precision highp float;
 in vec2 uv; out vec4 o;
 uniform sampler2D tex; uniform vec2 px;
@@ -91,12 +128,27 @@ void main() {
   o = vec4(c, 1.0);
 }`
 
+interface GlParams {
+  gain: [number, number, number]
+  black: number
+  white: number
+  gamma: number
+  sharp: number
+  denoise: number
+}
+
 class GlPass {
   readonly canvas = new OffscreenCanvas(2, 2)
   private gl: WebGL2RenderingContext
-  private prog: WebGLProgram
-  private tex: WebGLTexture
-  private u: Record<string, WebGLUniformLocation | null> = {}
+  private denoiseProg: WebGLProgram
+  private colorProg: WebGLProgram
+  private srcTex: WebGLTexture
+  private outTex: WebGLTexture
+  private histTex: WebGLTexture
+  private fbo: WebGLFramebuffer
+  private hasHist = false
+  private w = 0
+  private h = 0
 
   constructor() {
     const gl = this.canvas.getContext('webgl2', { premultipliedAlpha: false, preserveDrawingBuffer: true })
@@ -109,50 +161,104 @@ class GlPass {
       if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) ?? 'shader')
       return s
     }
-    const prog = gl.createProgram()!
-    gl.attachShader(prog, sh(gl.VERTEX_SHADER, VERT))
-    gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FRAG))
-    gl.linkProgram(prog)
-    this.prog = prog
-    gl.useProgram(prog)
+    const program = (frag: string, vert = VERT): WebGLProgram => {
+      const prog = gl.createProgram()!
+      gl.attachShader(prog, sh(gl.VERTEX_SHADER, vert))
+      gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, frag))
+      gl.bindAttribLocation(prog, 0, 'p')
+      gl.linkProgram(prog)
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) ?? 'link')
+      return prog
+    }
+    this.denoiseProg = program(DENOISE, VERT_FBO)
+    this.colorProg = program(COLOR)
     const buf = gl.createBuffer()
     gl.bindBuffer(gl.ARRAY_BUFFER, buf)
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
-    const loc = gl.getAttribLocation(prog, 'p')
-    gl.enableVertexAttribArray(loc)
-    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0)
-    this.tex = gl.createTexture()!
-    gl.bindTexture(gl.TEXTURE_2D, this.tex)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    for (const n of ['tex', 'px', 'gain', 'black', 'white', 'gamma', 'sharp']) this.u[n] = gl.getUniformLocation(prog, n)
+    gl.enableVertexAttribArray(0)
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
+    const tex = (): WebGLTexture => {
+      const t = gl.createTexture()!
+      gl.bindTexture(gl.TEXTURE_2D, t)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+      return t
+    }
+    this.srcTex = tex()
+    this.outTex = tex()
+    this.histTex = tex()
+    this.fbo = gl.createFramebuffer()!
   }
 
-  run(src: OffscreenCanvas, p: { gain: [number, number, number]; black: number; white: number; gamma: number; sharp: number }): OffscreenCanvas {
+  private resize(w: number, h: number): void {
+    if (w === this.w && h === this.h) return
     const gl = this.gl
-    if (this.canvas.width !== src.width || this.canvas.height !== src.height) {
-      this.canvas.width = src.width
-      this.canvas.height = src.height
+    this.w = w
+    this.h = h
+    this.canvas.width = w
+    this.canvas.height = h
+    for (const t of [this.outTex, this.histTex]) {
+      gl.bindTexture(gl.TEXTURE_2D, t)
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
     }
-    gl.viewport(0, 0, src.width, src.height)
-    gl.useProgram(this.prog)
-    gl.bindTexture(gl.TEXTURE_2D, this.tex)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.outTex, 0)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    this.hasHist = false
+  }
+
+  run(src: OffscreenCanvas, p: GlParams): OffscreenCanvas {
+    const gl = this.gl
+    const { width: w, height: h } = src
+    this.resize(w, h)
+    gl.viewport(0, 0, w, h)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, this.srcTex)
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src)
-    gl.uniform1i(this.u.tex, 0)
-    gl.uniform2f(this.u.px, 1 / src.width, 1 / src.height)
-    gl.uniform3f(this.u.gain, ...p.gain)
-    gl.uniform1f(this.u.black, p.black)
-    gl.uniform1f(this.u.white, p.white)
-    gl.uniform1f(this.u.gamma, p.gamma)
-    gl.uniform1f(this.u.sharp, p.sharp)
+
+    let colorInput = this.srcTex
+    if (p.denoise > 0) {
+      // 1) redutor de chuvisco → outTex (no framebuffer), depois vira o histórico do próximo quadro
+      gl.useProgram(this.denoiseProg)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo)
+      gl.activeTexture(gl.TEXTURE1)
+      gl.bindTexture(gl.TEXTURE_2D, this.histTex)
+      gl.uniform1i(gl.getUniformLocation(this.denoiseProg, 'cur'), 0)
+      gl.uniform1i(gl.getUniformLocation(this.denoiseProg, 'hist'), 1)
+      gl.uniform2f(gl.getUniformLocation(this.denoiseProg, 'px'), 1 / w, 1 / h)
+      gl.uniform1f(gl.getUniformLocation(this.denoiseProg, 'strength'), p.denoise)
+      gl.uniform1f(gl.getUniformLocation(this.denoiseProg, 'hasHist'), this.hasHist ? 1 : 0)
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+      gl.bindTexture(gl.TEXTURE_2D, this.histTex)
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, w, h)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+      this.hasHist = true
+      colorInput = this.outTex
+    } else this.hasHist = false
+
+    // 2) aprimoramento + nitidez → tela
+    gl.useProgram(this.colorProg)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, colorInput)
+    const u = (n: string): WebGLUniformLocation | null => gl.getUniformLocation(this.colorProg, n)
+    gl.uniform1i(u('tex'), 0)
+    gl.uniform2f(u('px'), 1 / w, 1 / h)
+    gl.uniform3f(u('gain'), ...p.gain)
+    gl.uniform1f(u('black'), p.black)
+    gl.uniform1f(u('white'), p.white)
+    gl.uniform1f(u('gamma'), p.gamma)
+    gl.uniform1f(u('sharp'), p.sharp)
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
     return this.canvas
   }
 }
 
 // ───────────── utilidades ─────────────
+
+/** Menor zoom (zoom out por software). */
+export const ZOOM_MIN = 0.6
 
 const even = (n: number): number => Math.max(2, Math.round(n / 2) * 2)
 const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v))
@@ -176,7 +282,9 @@ function fit(c: OffscreenCanvas, w: number, h: number): void {
 function isNeutral(fx: CameraFx): boolean {
   const c = fx.crop
   return (
-    fx.zoom <= 1.001 &&
+    Math.abs(fx.zoom - 1) < 0.001 &&
+    !fx.denoise &&
+    !fx.lowLight &&
     !fx.rotate &&
     !fx.flipH &&
     !fx.flipV &&
@@ -341,7 +449,10 @@ export class CameraProcessor {
       return frame
     }
     this.frameNo++
-    const needsAi = fx.background !== 'none' || fx.autoEnhance || fx.autoFrame || fx.smoothSkin > 0
+    // "Pouca luz" = aprimoramento automático + clarear + redutor de chuvisco forte.
+    const autoEnhance = fx.autoEnhance || fx.lowLight
+    const denoise = Math.max(clamp(fx.denoise, 0, 1), fx.lowLight ? 0.65 : 0)
+    const needsAi = fx.background !== 'none' || autoEnhance || fx.autoFrame || fx.smoothSkin > 0
     if (needsAi) this.ensureAi()
     const ts = this.timestamp(frame)
 
@@ -349,7 +460,7 @@ export class CameraProcessor {
     const srcH = frame.displayHeight
 
     // ── rosto (IA), ~10 vezes por segundo ──
-    if (this.ai?.face && (fx.autoEnhance || fx.autoFrame || fx.smoothSkin > 0) && this.frameNo % 3 === 0) {
+    if (this.ai?.face && (autoEnhance || fx.autoFrame || fx.smoothSkin > 0) && this.frameNo % 3 === 0) {
       try {
         const det = this.ai.face.detectForVideo(frame, ts)
         const best = det.detections
@@ -374,6 +485,8 @@ export class CameraProcessor {
     const regionW = Math.max(16, srcW - cl - cr)
     const regionH = Math.max(16, srcH - ct - cb)
 
+    // Abaixo de 1× é "zoom out": a imagem inteira encolhe e as bordas são preenchidas.
+    const zoomOut = clamp(fx.zoom, ZOOM_MIN, 1)
     let zoom = clamp(fx.zoom, 1, 4)
     let cx = 0.5 + clamp(fx.panX, -1, 1) * 0.5
     let cy = 0.5 + clamp(fx.panY, -1, 1) * 0.5
@@ -406,12 +519,27 @@ export class CameraProcessor {
     fctx.scale(fx.flipH ? -1 : 1, fx.flipV ? -1 : 1)
     const dw = sideways ? H : W
     const dh = sideways ? W : H
-    fctx.drawImage(frame, sx, sy, sw, sh, -dw / 2, -dh / 2, dw, dh)
+    if (zoomOut < 0.999) {
+      // Preenchimento das bordas: uma "névoa" com as cores do ambiente (desfoque bem forte, sem formas
+      // reconhecíveis — nada de rosto fantasma ampliado). A IA também não confunde isso com pessoa.
+      const m = H / 4
+      fctx.filter = `blur(${Math.round(H / 7)}px) brightness(0.7) saturate(0.85)`
+      fctx.drawImage(frame, cl, ct, regionW, regionH, -dw / 2 - m, -dh / 2 - m, dw + m * 2, dh + m * 2)
+      fctx.filter = 'none'
+      const zw = dw * zoomOut
+      const zh = dh * zoomOut
+      const ox = clamp(fx.panX, -1, 1) * ((dw - zw) / 2)
+      // Apoiada na borda de baixo (o corpo continua até o fim do quadro, como se estivesse mais longe);
+      // "Posição vertical" sobe a imagem até o centro.
+      const oy = clamp(1 + fx.panY, -1, 1) * ((dh - zh) / 2)
+      fctx.drawImage(frame, sx, sy, sw, sh, -zw / 2 + ox, -zh / 2 + oy, zw, zh)
+    } else fctx.drawImage(frame, sx, sy, sw, sh, -dw / 2, -dh / 2, dw, dh)
     fctx.restore()
+
 
     // Rosto nas coordenadas do quadro enquadrado (sem giro, aproximado).
     let face: FaceBox | null = null
-    if (this.faceRaw && !sideways && !rot) {
+    if (this.faceRaw && !sideways && !rot && zoomOut >= 0.999) {
       const f = this.faceRaw
       face = {
         x: ((f.x * srcW - sx) / sw) * W,
@@ -433,11 +561,13 @@ export class CameraProcessor {
     if (fx.smoothSkin > 0) stage = this.smooth(stage, fx.smoothSkin, face, W, H)
 
     // ── 4. aprimoramento automático + nitidez (WebGL) ──
-    if (fx.autoEnhance || fx.sharpness > 0) {
-      if (fx.autoEnhance && this.frameNo % 6 === 0) this.measure(stage, face)
-      const a = fx.autoEnhance ? this.auto : { r: 1, g: 1, b: 1, black: 0, white: 1, gamma: 1 }
-      const sharp = clamp(fx.sharpness, 0, 1) * 1.6 + (fx.autoEnhance ? 0.25 : 0)
-      const glOut = this.runGl(stage, { gain: [a.r, a.g, a.b], black: a.black, white: a.white, gamma: a.gamma, sharp })
+    // ── 4. redutor de chuvisco + aprimoramento automático + nitidez (WebGL) ──
+    if (autoEnhance || fx.sharpness > 0 || denoise > 0) {
+      if (autoEnhance && this.frameNo % 6 === 0) this.measure(stage, face, fx.lowLight)
+      const a = autoEnhance ? this.auto : { r: 1, g: 1, b: 1, black: 0, white: 1, gamma: 1 }
+      // Nitidez automática menor quando o redutor está forte (senão ela devolve o chuvisco).
+      const sharp = clamp(fx.sharpness, 0, 1) * 1.6 + (autoEnhance ? 0.25 * (1 - denoise * 0.7) : 0)
+      const glOut = this.runGl(stage, { gain: [a.r, a.g, a.b], black: a.black, white: a.white, gamma: a.gamma, sharp, denoise })
       if (glOut) stage = glOut
     }
 
@@ -447,7 +577,7 @@ export class CameraProcessor {
     const filter = FILTER_BY_ID.get(fx.filter) ?? FILTER_BY_ID.get('none')!
     const strength = clamp(fx.filterStrength, 0, 1)
     const adj =
-      `brightness(${clamp(fx.brightness, 0.2, 2.5)}) contrast(${clamp(fx.contrast, 0.2, 2.5)}) ` +
+      `brightness(${clamp(fx.brightness * (fx.lowLight ? 1.12 : 1), 0.2, 2.5)}) contrast(${clamp(fx.contrast * (fx.lowLight ? 1.05 : 1), 0.2, 2.5)}) ` +
       `saturate(${clamp(fx.saturation, 0, 3)})` +
       (fx.hue ? ` hue-rotate(${clamp(fx.hue, -180, 180)}deg)` : '')
     octx.globalCompositeOperation = 'source-over'
@@ -593,9 +723,12 @@ export class CameraProcessor {
     const custom = id === 'custom' ? loadCustomBackground() : null
     if (custom && custom !== this.customBgSrc) {
       this.customBgSrc = custom
-      void fetch(custom)
-        .then((r) => r.blob())
-        .then((b) => createImageBitmap(b))
+      // Carrega como <img>: fetch() de "data:" é barrado pela CSP (connect-src) e a imagem nunca aparecia.
+      const img = new Image()
+      img.src = custom
+      void img
+        .decode()
+        .then(() => createImageBitmap(img))
         .then((bmp) => {
           this.customBg?.close()
           this.customBg = bmp
@@ -644,7 +777,7 @@ export class CameraProcessor {
   }
 
   /** Estatísticas para o aprimoramento automático (exposição no rosto, balanço de branco, níveis). */
-  private measure(src: OffscreenCanvas, face: FaceBox | null): void {
+  private measure(src: OffscreenCanvas, face: FaceBox | null, lowLight = false): void {
     const [s, sctx] = this.small
     const sw = 64
     const shh = Math.max(16, Math.round((64 * src.height) / src.width))
@@ -694,7 +827,7 @@ export class CameraProcessor {
     }
     const lum = refN ? ref / refN : 0.5
     const norm = clamp((lum - black) / Math.max(0.05, white - black), 0.02, 0.98)
-    const target = face ? 0.56 : 0.5
+    const target = (face ? 0.56 : 0.5) + (lowLight ? 0.06 : 0)
     const gamma = clamp(Math.log(target) / Math.log(norm), 0.55, 1.5)
 
     // Balanço de branco (mundo cinza), com força moderada.

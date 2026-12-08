@@ -17,6 +17,11 @@
 
   onMount(async () => {
     await settings.init()
+    // 0.5.0 aplicava o "Pouca luz" mexendo nos controles; agora é um liga/desliga próprio.
+    const fx = settings.value.camera.fx
+    if (fx.brightness === 1.2 && fx.contrast === 1.08 && fx.sharpness === 0.3 && fx.autoEnhance) {
+      await settings.set({ camera: { fx: { lowLight: true, brightness: 1, contrast: 1, sharpness: 0, autoEnhance: false } } })
+    }
     await session.init()
     ready = true
     const announce = (version: string): void =>

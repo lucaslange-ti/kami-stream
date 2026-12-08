@@ -13,6 +13,7 @@
     type CameraFilter
   } from '../lib/camera-filters'
   import { defaultCameraFx, type CameraFx, type DeepPartial } from '../../../shared/types'
+  import { ZOOM_MIN } from '../lib/camera-fx'
 
   type Tab = 'enquadrar' | 'fundo' | 'filtros' | 'ajustes' | 'ia'
   let tab = $state<Tab>('enquadrar')
@@ -57,9 +58,10 @@
     set({ rotate: (((fx.rotate + delta) % 360) + 360) % 360 as CameraFx['rotate'] })
   }
 
-  function lowLight(): void {
-    set({ brightness: 1.2, contrast: 1.08, autoEnhance: true, sharpness: 0.3, smoothSkin: Math.max(fx.smoothSkin, 0.3) })
-    ui.toast('Modo pouca luz aplicado', 'success', 2000)
+  async function setWide(on: boolean): Promise<void> {
+    await settings.set({ camera: { fx: { wide: on } } })
+    // Trocar o formato exige reabrir a câmera.
+    if (session.cameraOn) await session.restartCamera()
   }
 
   function reset(): void {
@@ -106,7 +108,15 @@
 
   <div class="body">
     {#if tab === 'enquadrar'}
-      {@render slider('Zoom', 'zoom', 1, 4, 0.05, (v) => `${v.toFixed(1)}×`, 1)}
+      {@render slider('Zoom', 'zoom', ZOOM_MIN, 4, 0.05, (v) => `${v.toFixed(2).replace(/0$/, '')}×`, 1)}
+      <p class="note">Abaixo de 1× afasta a imagem e preenche as bordas com a cena desfocada (ou com o fundo escolhido).</p>
+      <div class="ai-row">
+        <div>
+          <b>Campo de visão amplo</b>
+          <p>Usa o formato 4:3 nativo da câmera, que em muitas webcams mostra mais em cima e embaixo (afasta de verdade, com um pouco menos de resolução).</p>
+        </div>
+        <Toggle checked={fx.wide} label="Campo de visão amplo" onchange={(v) => void setWide(v)} />
+      </div>
       {@render slider('Posição horizontal', 'panX', -1, 1, 0.02, (v) => `${Math.round(v * 100)}`, 0)}
       {@render slider('Posição vertical', 'panY', -1, 1, 0.02, (v) => `${Math.round(v * 100)}`, 0)}
       <div class="buttons">
@@ -177,12 +187,17 @@
       {@render slider('Saturação', 'saturation', 0, 2.5, 0.01, (v) => `${Math.round(v * 100)}%`, 1)}
       {@render slider('Matiz (cor)', 'hue', -180, 180, 1, (v) => `${v}°`, 0)}
       {@render slider('Temperatura', 'warmth', -1, 1, 0.02, (v) => (v > 0 ? `+${Math.round(v * 100)} quente` : v < 0 ? `${Math.round(v * 100)} frio` : '0'), 0)}
+      {@render slider('Reduzir chuvisco', 'denoise', 0, 1, 0.02, (v) => `${Math.round(v * 100)}%`, 0)}
       {@render slider('Nitidez', 'sharpness', 0, 1, 0.02, (v) => `${Math.round(v * 100)}%`, 0)}
       {@render slider('Suavizar pele', 'smoothSkin', 0, 1, 0.02, (v) => `${Math.round(v * 100)}%`, 0)}
       {@render slider('Vinheta', 'vignette', 0, 1, 0.02, (v) => `${Math.round(v * 100)}%`, 0)}
       {@render slider('Granulado', 'grain', 0, 1, 0.02, (v) => `${Math.round(v * 100)}%`, 0)}
-      <div class="buttons">
-        <button class="btn sm" onclick={lowLight}><Icon name="sparkles" size={14} /> Pouca luz</button>
+      <div class="ai-row">
+        <div>
+          <b>Modo pouca luz</b>
+          <p>Clareia, corrige a exposição sozinho e reduz bastante o chuvisco. Desligue para voltar ao normal.</p>
+        </div>
+        <Toggle checked={fx.lowLight} label="Modo pouca luz" onchange={(v) => set({ lowLight: v })} />
       </div>
     {:else}
       <div class="ai-row">
