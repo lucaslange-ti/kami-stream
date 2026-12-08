@@ -36,7 +36,16 @@ git push -u origin main
 if ($LASTEXITCODE -ne 0) { throw 'git push falhou' }
 
 # ---------- token do GitHub (o mesmo login usado no push) ----------
-$cred = "protocol=https`nhost=github.com`n`n" | git credential fill
+# Escreve direto no stdin do git: o pipe do PowerShell pode prefixar um BOM e o git recusa a entrada.
+$psi = New-Object System.Diagnostics.ProcessStartInfo 'git', 'credential fill'
+$psi.UseShellExecute = $false
+$psi.RedirectStandardInput = $true
+$psi.RedirectStandardOutput = $true
+$proc = [System.Diagnostics.Process]::Start($psi)
+$proc.StandardInput.Write("protocol=https`nhost=github.com`n`n")
+$proc.StandardInput.Close()
+$cred = $proc.StandardOutput.ReadToEnd() -split "`r?`n"
+$proc.WaitForExit()
 $token = ($cred | Where-Object { $_ -like 'password=*' }) -replace '^password=', ''
 if (-not $token) { throw 'Nao achei o login do GitHub no Git.' }
 $headers = @{ Authorization = "Bearer $token"; Accept = 'application/vnd.github+json'; 'User-Agent' = 'kami-stream-release' }
