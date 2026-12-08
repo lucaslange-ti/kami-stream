@@ -1,4 +1,6 @@
 import type { DrawMessage } from '../../../shared/types'
+import { EMOJI_LIFETIME_MS, EMOJI_OPACITY, EMOJI_OPACITY_MIN, EMOJI_SIZE_MAX, EMOJI_SIZE_MIN } from '../../../shared/emojis'
+import { emojiImage } from './emojis'
 
 /** Traços e "pings" desenhados sobre uma transmissão (coordenadas normalizadas 0..1). */
 interface Stroke {
@@ -20,6 +22,17 @@ interface Ping {
   created: number
 }
 
+interface StuckEmoji {
+  id: string
+  from: string
+  e: string
+  x: number
+  y: number
+  s: number
+  o: number
+  created: number
+}
+
 export interface ContentRect {
   x: number
   y: number
@@ -33,10 +46,13 @@ const FADE_TAIL_MS = 700
 export class DrawLayer {
   private strokes = new Map<string, Stroke>()
   private pings: Ping[] = []
+  private emojis: StuckEmoji[] = []
   fadeMs = 4000
+  /** Chamado quando algo precisa ser redesenhado sem mensagem nova (ex.: imagem de emoji carregou). */
+  onInvalidate: () => void = () => undefined
 
   get empty(): boolean {
-    return this.strokes.size === 0 && this.pings.length === 0
+    return this.strokes.size === 0 && this.pings.length === 0 && this.emojis.length === 0
   }
 
   apply(msg: DrawMessage): void {
@@ -52,13 +68,28 @@ export class DrawLayer {
       if (msg.end) s.done = true
     } else if (msg.t === 'ping') {
       this.pings.push({ id: msg.id, from: msg.from, x: msg.x, y: msg.y, color: msg.c, name: msg.name, created: now })
+    } else if (msg.t === 'emoji') {
+      const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, Number(v) || 0))
+      this.emojis.push({
+        id: msg.id,
+        from: msg.from,
+        e: String(msg.e),
+        x: clamp(msg.x, 0, 1),
+        y: clamp(msg.y, 0, 1),
+        s: clamp(msg.s, EMOJI_SIZE_MIN, EMOJI_SIZE_MAX),
+        o: clamp(msg.o ?? EMOJI_OPACITY, EMOJI_OPACITY_MIN, 1),
+        created: now
+      })
+      if (this.emojis.length > 60) this.emojis.shift()
     } else if (msg.t === 'clear') {
       if (msg.to === '*') {
         for (const [id, s] of this.strokes) if (s.from === msg.from) this.strokes.delete(id)
         this.pings = this.pings.filter((p) => p.from !== msg.from)
+        this.emojis = this.emojis.filter((e) => e.from !== msg.from)
       } else {
         this.strokes.clear()
         this.pings = []
+        this.emojis = []
       }
     }
   }
@@ -66,6 +97,7 @@ export class DrawLayer {
   clear(): void {
     this.strokes.clear()
     this.pings = []
+    this.emojis = []
   }
 
   /** Desenha no contexto; devolve true se ainda há algo animando. */
@@ -104,6 +136,21 @@ export class DrawLayer {
       ctx.stroke()
     }
     ctx.shadowBlur = 0
+
+    // Emojis: opacidade escolhida por quem colou; somem depois de 3 s (com um esmaecer curto no fim).
+    // Animados trocam de quadro a cada frame (o laço continua enquanto houver emoji na tela).
+    this.emojis = this.emojis.filter((e) => now - e.created < EMOJI_LIFETIME_MS)
+    for (const e of this.emojis) {
+      const img = emojiImage(e.e, this.onInvalidate, now)
+      if (!img) continue
+      const age = now - e.created
+      const tail = 250
+      const fade = age > EMOJI_LIFETIME_MS - tail ? (EMOJI_LIFETIME_MS - age) / tail : 1
+      const h = e.s * rect.height
+      const w = (h * img.width) / Math.max(1, img.height)
+      ctx.globalAlpha = e.o * Math.max(0, fade)
+      ctx.drawImage(img, rect.x + e.x * rect.width - w / 2, rect.y + e.y * rect.height - h / 2, w, h)
+    }
 
     this.pings = this.pings.filter((p) => now - p.created < PING_MS)
     for (const p of this.pings) {

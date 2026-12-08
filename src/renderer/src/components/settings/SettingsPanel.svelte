@@ -445,7 +445,7 @@
             <Toggle checked={s.viewer.showOwnPreview} label="Prévia" onchange={(v) => settings.set({ viewer: { showOwnPreview: v } })} />
           </Row>
         {:else if ui.settingsSection === 'drawing'}
-          <Row label="Ferramenta de desenho" desc="Permite que você desenhe e marque pontos nas transmissões dos amigos.">
+          <Row label="Ferramenta de desenho" desc="Permite que você desenhe, marque pontos e cole emojis nas transmissões dos amigos. Os emojis (os 300 mais baixados de anime do emoji.gg) são baixados na primeira vez que o app abre.">
             <Toggle checked={s.drawing.enabled} label="Desenho" onchange={(v) => settings.set({ drawing: { enabled: v } })} />
           </Row>
           <Row label="Permitir desenhos na minha tela" desc="Os desenhos dos amigos aparecem por cima da sua tela real enquanto você transmite (só você vê).">

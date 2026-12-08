@@ -4,11 +4,28 @@
   import { session } from '../lib/session.svelte'
   import { settings } from '../lib/settings.svelte'
   import { displayName } from '../../../shared/types'
+  import { EMOJI_BY_ID, emojiUrl } from '../../../shared/emojis'
+  import { withUse } from '../lib/emojis'
 
-  let { video, target, active }: { video: HTMLVideoElement | undefined; target: string; active: boolean } = $props()
+  let {
+    video,
+    target,
+    active,
+    emoji = null
+  }: {
+    video: HTMLVideoElement | undefined
+    target: string
+    active: boolean
+    /** Com um emoji escolhido, o clique cola o emoji em vez de desenhar. */
+    emoji?: string | null
+  } = $props()
+
+  const emojiInfo = $derived(emoji ? (EMOJI_BY_ID.get(emoji) ?? null) : null)
+  let ghost = $state<{ x: number; y: number; h: number } | null>(null)
 
   let canvas = $state<HTMLCanvasElement>()
   const layer = new DrawLayer()
+  layer.onInvalidate = () => schedule()
   let raf = 0
   let width = 0
   let height = 0
@@ -97,8 +114,36 @@
     pending = []
   }
 
+  function placeEmoji(e: PointerEvent): void {
+    const p = norm(e)
+    if (!p || !emojiInfo) return
+    const s = settings.value.drawing.emojiSize
+    const o = settings.value.drawing.emojiOpacity
+    session.sendDraw({ t: 'emoji', id: session.newDrawId(), to: target, from: session.me, e: emojiInfo.id, x: p[0], y: p[1], s, o })
+    void settings.set({ drawing: { emojiUsage: withUse(settings.value.drawing.emojiUsage, emojiInfo.id) } })
+  }
+
+  function hover(e: PointerEvent): void {
+    if (!active || !emojiInfo || !canvas) {
+      ghost = null
+      return
+    }
+    const box = canvas.getBoundingClientRect()
+    const r = rect()
+    const inside = norm(e)
+    ghost = inside ? { x: e.clientX - box.left, y: e.clientY - box.top, h: settings.value.drawing.emojiSize * r.height } : null
+  }
+
+  $effect(() => {
+    if (!active || !emojiInfo) ghost = null
+  })
+
   function down(e: PointerEvent): void {
     if (!active || e.button !== 0) return
+    if (emojiInfo) {
+      placeEmoji(e)
+      return
+    }
     const p = norm(e)
     if (!p) return
     canvas!.setPointerCapture(e.pointerId)
@@ -111,6 +156,7 @@
   }
 
   function move(e: PointerEvent): void {
+    hover(e)
     if (!strokeId) return
     if (!moved && Math.hypot(e.clientX - downPos[0], e.clientY - downPos[1]) > 4) {
       moved = true
@@ -150,7 +196,20 @@
   onpointermove={move}
   onpointerup={up}
   onpointercancel={up}
+  onpointerleave={() => (ghost = null)}
+  class:emoji={!!emojiInfo}
 ></canvas>
+{#if ghost && emojiInfo}
+  <img
+    class="ghost"
+    src={emojiUrl(emojiInfo)}
+    alt=""
+    style:left="{ghost.x}px"
+    style:top="{ghost.y}px"
+    style:height="{ghost.h}px"
+    style:opacity={settings.value.drawing.emojiOpacity * 0.8}
+  />
+{/if}
 
 <style>
   canvas {
@@ -164,5 +223,16 @@
   canvas.active {
     pointer-events: auto;
     cursor: crosshair;
+  }
+  canvas.active.emoji {
+    cursor: copy;
+  }
+  /* Prévia do emoji seguindo o cursor (não recebe cliques). */
+  .ghost {
+    position: absolute;
+    z-index: 2;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+    width: auto;
   }
 </style>

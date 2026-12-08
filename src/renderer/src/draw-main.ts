@@ -4,6 +4,7 @@ import { DrawLayer } from './lib/draw'
 const canvas = document.getElementById('c') as HTMLCanvasElement
 const ctx = canvas.getContext('2d')!
 const layer = new DrawLayer()
+layer.onInvalidate = () => schedule()
 let raf = 0
 
 function resize(): void {

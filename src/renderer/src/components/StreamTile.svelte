@@ -3,6 +3,9 @@
   import DrawCanvas from './DrawCanvas.svelte'
   import StatsBadge from './StatsBadge.svelte'
   import ControlLayer from './ControlLayer.svelte'
+  import EmojiPicker from './EmojiPicker.svelte'
+  import { EMOJI_BY_ID, emojiUrl } from '../../../shared/emojis'
+  import { sortEmojis } from '../lib/emojis'
   import { session, type StreamView } from '../lib/session.svelte'
   import { settings } from '../lib/settings.svelte'
   import { ui } from '../lib/ui.svelte'
@@ -27,6 +30,34 @@
   let tileEl = $state<HTMLDivElement>()
   let videoEl = $state<HTMLVideoElement>()
   let drawing = $state(false)
+  // Emojis: escolhe no seletor e clica na tela para colar.
+  let placing = $state(false)
+  let pickerOpen = $state(false)
+  let selectedEmoji = $state<string | null>(null)
+  const selectedInfo = $derived(selectedEmoji ? (EMOJI_BY_ID.get(selectedEmoji) ?? null) : null)
+  /** Algum modo que usa o mouse sobre o vídeo: a barra sai de cima do vídeo. */
+  const busyPointer = $derived(drawing || placing)
+
+  function pickEmoji(id: string): void {
+    selectedEmoji = id
+    pickerOpen = false
+    placing = true
+    drawing = false
+    if (ctl?.mouse) session.stopControl('mouse')
+  }
+
+  function toggleEmojiTool(): void {
+    if (placing) {
+      placing = false
+      pickerOpen = false
+      return
+    }
+    if (!pickerOpen && !selectedEmoji) {
+      const s = sortEmojis(settings.value.drawing.emojiFavorites, settings.value.drawing.emojiUsage)
+      selectedEmoji = (s.favorites[0] ?? s.others[0])?.id ?? null
+    }
+    pickerOpen = !pickerOpen
+  }
   // null = segue a configuração "Mostrar estatísticas"; o botão sobrepõe a configuração neste tile.
   let statsOverride = $state<boolean | null>(null)
 
@@ -47,7 +78,10 @@
   function toggleControl(kind: 'mouse' | 'keyboard'): void {
     if (ctl?.[kind]) session.stopControl(kind)
     else {
-      if (kind === 'mouse') drawing = false
+      if (kind === 'mouse') {
+        drawing = false
+        placing = false
+      }
       session.startControl(view.identity, view.name, kind)
     }
   }
@@ -112,7 +146,11 @@
   })
 
   $effect(() => {
-    if (!canDraw) drawing = false
+    if (!canDraw) {
+      drawing = false
+      placing = false
+      pickerOpen = false
+    }
   })
 
   function toggleOverlay(): void {
@@ -192,10 +230,10 @@
   class:compact
   class:focused
   class:popout
-  class:docked={drawing || controllingMouse}
-  class:idle={!pointerActive && !overControls && !drawing && !controllingMouse}
+  class:docked={busyPointer || controllingMouse}
+  class:idle={!pointerActive && !overControls && !busyPointer && !controllingMouse && !pickerOpen}
   bind:this={tileEl}
-  ondblclick={() => !drawing && !controllingMouse && fullscreen()}
+  ondblclick={() => !busyPointer && !controllingMouse && fullscreen()}
   onpointermove={wake}
   onpointerdown={wake}
   onpointerleave={sleep}
@@ -222,7 +260,7 @@
     <!-- svelte-ignore a11y_media_has_caption -->
     <video bind:this={videoEl} class:mirror={view.mirror} autoplay playsinline muted></video>
     {#if !view.muted && view.kind === 'screen'}
-      <DrawCanvas video={videoEl} target={view.identity} active={drawing} />
+      <DrawCanvas video={videoEl} target={view.identity} active={busyPointer} emoji={placing ? selectedEmoji : null} />
     {/if}
     {#if controllingMouse}
       <ControlLayer video={videoEl} />
@@ -255,7 +293,7 @@
 
   <div
     class="controls"
-    class:show={pointerActive || overControls}
+    class:show={pointerActive || overControls || pickerOpen}
     role="toolbar"
     tabindex="-1"
     onpointerenter={() => (overControls = true)}
@@ -288,15 +326,25 @@
       <span class="drawing-hint" title="Arraste para riscar, clique para marcar um ponto">
         <Icon name="pen" size={13} /> <span class="hint-text">Desenhando — arraste para riscar, clique para marcar</span>
       </span>
+    {/if}
+    {#if placing && selectedInfo}
+      <button class="btn sm emoji-current" data-emoji-toggle title="Trocar emoji" onclick={() => (pickerOpen = !pickerOpen)}>
+        <img src={emojiUrl(selectedInfo)} alt={selectedInfo.name} draggable="false" />
+      </button>
+      <span class="drawing-hint" title="Clique na tela para colar o emoji (some em 3 s)">
+        <span class="hint-text">Clique na tela para colar · some em 3 s</span>
+      </span>
+    {/if}
+    {#if busyPointer}
       <button
         class="btn sm"
-        title="Apagar os seus desenhos"
+        title="Apagar os seus desenhos e emojis"
         onclick={() => session.sendDraw({ t: 'clear', to: '*', from: session.me })}
       >
         <Icon name="eraser" size={14} /> <span class="hint-text">Limpar meus</span>
       </button>
     {/if}
-    {#if ctl && canControl && !drawing}
+    {#if ctl && canControl && !busyPointer}
       <span class="drawing-hint" title="Aperte Esc 3 vezes seguidas para sair do controle">
         <Icon name={ctl.keyboard ? 'keyboard' : 'mouse'} size={13} />
         <span class="hint-text">Controlando {ctl.mouse && ctl.keyboard ? 'mouse e teclado' : ctl.mouse ? 'o mouse' : 'o teclado'} — Esc 3× para sair</span>
@@ -330,10 +378,23 @@
         title="Desenhar na tela"
         onclick={() => {
           drawing = !drawing
-          if (drawing && ctl?.mouse) session.stopControl('mouse')
+          if (drawing) {
+            placing = false
+            pickerOpen = false
+            if (ctl?.mouse) session.stopControl('mouse')
+          }
         }}
       >
         <Icon name="pen" size={15} />
+      </button>
+      <button
+        class="btn icon sm"
+        class:on={placing || pickerOpen}
+        data-emoji-toggle
+        title={placing ? 'Parar de colar emojis' : 'Emojis'}
+        onclick={toggleEmojiTool}
+      >
+        <Icon name="smile" size={15} />
       </button>
     {/if}
     {#if !compact}
@@ -365,6 +426,9 @@
       </button>
     {/if}
   </div>
+  {#if pickerOpen && canDraw && !elsewhere}
+    <EmojiPicker selected={selectedEmoji} onpick={pickEmoji} onclose={() => (pickerOpen = false)} />
+  {/if}
 </div>
 
 <style>
@@ -568,6 +632,14 @@
   .pct.boost {
     color: var(--warn);
     font-weight: 600;
+  }
+  .emoji-current {
+    padding: 2px 6px;
+  }
+  .emoji-current img {
+    height: 22px;
+    width: auto;
+    display: block;
   }
   .drawing-hint {
     display: inline-flex;

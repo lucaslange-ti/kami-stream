@@ -39,6 +39,7 @@ import {
   updateOverlay
 } from './overlays'
 import { installUpdateNow, startUpdater, updateReady } from './updater'
+import { handleEmojiProtocol, precacheEmojis, registerEmojiScheme } from './emojis'
 import { applyControlInput, handleEscPress, onControlEscape, releaseControlInput, setControlActive } from './control'
 import {
   displayName,
@@ -88,6 +89,8 @@ let privacyAuto = false
 let isLive = false
 
 // ───────────── instância única + links kamistream:// ─────────────
+
+registerEmojiScheme()
 
 if (!app.requestSingleInstanceLock()) {
   app.quit()
@@ -608,6 +611,7 @@ app.whenReady().then(() => {
     }
   })
 
+  handleEmojiProtocol()
   registerIpc()
   createMainWindow()
   createTray()
@@ -615,6 +619,7 @@ app.whenReady().then(() => {
   void applyServerMode()
   applyDiscovery()
   startUpdater((version) => send('app:updateReady', version))
+  setTimeout(() => void precacheEmojis(), 8000)
 })
 
 app.on('before-quit', () => {

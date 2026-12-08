@@ -118,6 +118,11 @@ export interface Settings {
     hostClickPing: boolean
     color: string
     fadeSeconds: number
+    /** Emojis: tamanho (fração da altura do vídeo), opacidade, favoritos e contagem de uso. */
+    emojiSize: number
+    emojiOpacity: number
+    emojiFavorites: string[]
+    emojiUsage: [string, number][]
   }
   /** Controle remoto: amigos podem mexer no mouse/teclado de quem transmite. */
   control: {
@@ -190,7 +195,7 @@ export function defaultSettings(): Settings {
       bounds: null
     },
     viewer: { buffer: 'smooth', showStats: false, showOwnPreview: true },
-    drawing: { enabled: true, allowOnMyScreen: true, hostClickPing: false, color: '#f472b6', fadeSeconds: 4 },
+    drawing: { enabled: true, allowOnMyScreen: true, hostClickPing: false, color: '#f472b6', fadeSeconds: 4, emojiSize: 0.1, emojiOpacity: 0.75, emojiFavorites: [], emojiUsage: [] },
     control: { allowMouse: false, allowKeyboard: false },
     notifications: { friendOnline: false, friendLive: true },
     app: { mica: true, showFriends: true, lanDiscovery: true, hideFromCapture: false, closeToTray: true, startWithWindows: false },
@@ -338,6 +343,8 @@ export type DrawMessage =
   | { t: 'stroke'; id: string; to: string; from: string; c: string; w: number; p: [number, number][]; end?: boolean }
   | { t: 'ping'; id: string; to: string; from: string; c: string; x: number; y: number; name: string }
   | { t: 'clear'; to: string; from: string }
+  /** Emoji colado na tela: e = id do emoji (src/shared/emojis.ts), s = altura relativa ao vídeo, o = opacidade. */
+  | { t: 'emoji'; id: string; to: string; from: string; e: string; x: number; y: number; s: number; o?: number }
 
 export function buildJoinLink(link: JoinLink): string {
   const enc = (v: string): string => encodeURIComponent(v).replace(/%3A/gi, ':')
