@@ -91,6 +91,7 @@ namespace KamiNative
 
         /// <summary>
         /// move X Y | button X Y left|right|middle down|up | wheel X Y DY DX | key SCAN 0|1 down|up | release
+        /// Modo jogo (relativo, sem posição): rel DX DY | btn left|right|middle down|up | wheelrel DY DX
         /// </summary>
         public static void Handle(string arg)
         {
@@ -110,6 +111,20 @@ namespace KamiNative
                     int dy = I(3), dx = I(4);
                     if (dy != 0) Send(Mouse(MOUSEEVENTF_WHEEL, 0, 0, unchecked((uint)dy)));
                     if (dx != 0) Send(Mouse(MOUSEEVENTF_HWHEEL, 0, 0, unchecked((uint)dx)));
+                    break;
+                case "rel":
+                    // Movimento relativo, como um mouse físico: é o que jogos com câmera no mouse leem.
+                    int rx = Math.Max(-3000, Math.Min(3000, I(1)));
+                    int ry = Math.Max(-3000, Math.Min(3000, I(2)));
+                    if (rx != 0 || ry != 0) Send(Mouse(MOUSEEVENTF_MOVE, rx, ry));
+                    break;
+                case "btn":
+                    Button(a[1], a[2] == "down");
+                    break;
+                case "wheelrel":
+                    int wy = I(1), wx = I(2);
+                    if (wy != 0) Send(Mouse(MOUSEEVENTF_WHEEL, 0, 0, unchecked((uint)wy)));
+                    if (wx != 0) Send(Mouse(MOUSEEVENTF_HWHEEL, 0, 0, unchecked((uint)wx)));
                     break;
                 case "key":
                     Key(I(1), a[2] == "1", a[3] == "down");

@@ -595,7 +595,7 @@ app.whenReady().then(() => {
   settings.load()
 
   session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
-    callback(['media', 'display-capture', 'notifications', 'fullscreen', 'clipboard-sanitized-write'].includes(permission))
+    callback(['media', 'display-capture', 'notifications', 'fullscreen', 'clipboard-sanitized-write', 'pointerLock'].includes(permission))
   })
   session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
     try {

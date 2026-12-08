@@ -1156,11 +1156,11 @@ class Session {
   }
 
   /** Quem assiste: envia um movimento/clique/tecla. Movimentos vão pelo canal rápido (sem reenvio). */
-  sendControlInput(msg: Extract<ControlMessage, { t: 'move' | 'button' | 'wheel' | 'key' }>): void {
+  sendControlInput(msg: Extract<ControlMessage, { t: 'move' | 'button' | 'wheel' | 'key' | 'rel' }>): void {
     const c = this.control
     if (!c) return
     if (msg.t === 'key' ? !c.keyboard : !c.mouse) return
-    this.sendControl(c.identity, msg, msg.t !== 'move')
+    this.sendControl(c.identity, msg, msg.t !== 'move' && msg.t !== 'rel')
   }
 
   /** Quem transmite: encerra o controle de alguém (ou de todos). */
@@ -1220,6 +1220,7 @@ class Session {
         return
       }
       case 'move':
+      case 'rel':
       case 'button':
       case 'wheel':
       case 'key': {

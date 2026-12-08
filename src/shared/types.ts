@@ -202,6 +202,9 @@ export interface Settings {
   control: {
     allowMouse: boolean
     allowKeyboard: boolean
+    /** Quem controla: modo jogo (cursor preso, movimento relativo) e sensibilidade. */
+    gameMode: boolean
+    gameSensitivity: number
   }
   notifications: {
     friendOnline: boolean
@@ -270,7 +273,7 @@ export function defaultSettings(): Settings {
     },
     viewer: { buffer: 'smooth', showStats: false, showOwnPreview: true },
     drawing: { enabled: true, allowOnMyScreen: true, hostClickPing: false, color: '#f472b6', fadeSeconds: 4, emojiSize: 0.1, emojiOpacity: 0.75, emojiFavorites: [], emojiUsage: [] },
-    control: { allowMouse: false, allowKeyboard: false },
+    control: { allowMouse: false, allowKeyboard: false, gameMode: false, gameSensitivity: 1 },
     notifications: { friendOnline: false, friendLive: true },
     app: { mica: true, showFriends: true, lanDiscovery: true, hideFromCapture: false, closeToTray: true, startWithWindows: false },
     hotkeys: structuredClone(DEFAULT_HOTKEYS)
@@ -302,8 +305,11 @@ export type ControlMessage =
   | { t: 'start'; kind: ControlKind }
   | { t: 'stop'; kind?: ControlKind }
   | { t: 'move'; x: number; y: number }
-  | { t: 'button'; x: number; y: number; b: 'left' | 'right' | 'middle'; down: boolean }
-  | { t: 'wheel'; x: number; y: number; dy: number; dx: number }
+  /** rel = modo jogo: clique/roda sem mover o cursor para uma posição. */
+  | { t: 'button'; x: number; y: number; b: 'left' | 'right' | 'middle'; down: boolean; rel?: boolean }
+  | { t: 'wheel'; x: number; y: number; dy: number; dx: number; rel?: boolean }
+  /** Modo jogo: deslocamento relativo do mouse (como um mouse físico), em pixels. */
+  | { t: 'rel'; dx: number; dy: number }
   | { t: 'key'; code: string; down: boolean }
   /** Quem transmite → quem controla: controle aceito, recusado ou encerrado. */
   | { t: 'granted'; kind: ControlKind }
@@ -312,8 +318,11 @@ export type ControlMessage =
 /** Entrada já validada que a interface de quem transmite repassa ao processo principal. */
 export type ControlInput =
   | { t: 'move'; x: number; y: number }
-  | { t: 'button'; x: number; y: number; b: 'left' | 'right' | 'middle'; down: boolean }
-  | { t: 'wheel'; x: number; y: number; dy: number; dx: number }
+  /** rel = modo jogo: clique/roda sem mover o cursor para uma posição. */
+  | { t: 'button'; x: number; y: number; b: 'left' | 'right' | 'middle'; down: boolean; rel?: boolean }
+  | { t: 'wheel'; x: number; y: number; dy: number; dx: number; rel?: boolean }
+  /** Modo jogo: deslocamento relativo do mouse (como um mouse físico), em pixels. */
+  | { t: 'rel'; dx: number; dy: number }
   | { t: 'key'; code: string; down: boolean }
 
 // ───────────── IPC ─────────────

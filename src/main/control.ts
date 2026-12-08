@@ -44,6 +44,24 @@ export async function applyControlInput(target: ShareTarget | null, msg: Control
     return
   }
   if (!c.allowMouse) return
+  // Modo jogo: sem posição na tela, só deslocamento/cliques (não precisa do retângulo).
+  if (msg.t === 'rel') {
+    const dx = Math.max(-3000, Math.min(3000, Math.round(Number(msg.dx) || 0)))
+    const dy = Math.max(-3000, Math.min(3000, Math.round(Number(msg.dy) || 0)))
+    if (dx || dy) nativeSys.input(`rel ${dx} ${dy}`)
+    return
+  }
+  if (msg.t === 'button' && msg.rel) {
+    const b = msg.b === 'right' || msg.b === 'middle' ? msg.b : 'left'
+    nativeSys.input(`btn ${b} ${msg.down ? 'down' : 'up'}`)
+    return
+  }
+  if (msg.t === 'wheel' && msg.rel) {
+    const dy = Math.max(-1200, Math.min(1200, Math.round(Number(msg.dy) || 0)))
+    const dx = Math.max(-1200, Math.min(1200, Math.round(Number(msg.dx) || 0)))
+    nativeSys.input(`wheelrel ${dy} ${dx}`)
+    return
+  }
   const rect = await targetRect(target)
   if (!rect) return
   const x = Math.round(rect.x + clamp01(msg.x) * (rect.width - 1))

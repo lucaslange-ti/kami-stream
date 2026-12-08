@@ -75,6 +75,10 @@
   const controllingMouse = $derived(!!ctl?.mouse && canControl)
   const controllingKeyboard = $derived(!!ctl?.keyboard && canControl)
 
+  /** Modo jogo: cursor preso no vídeo (Pointer Lock). */
+  let mouseLocked = $state(false)
+  const gameMode = $derived(settings.value.control.gameMode)
+
   function toggleControl(kind: 'mouse' | 'keyboard'): void {
     if (ctl?.[kind]) session.stopControl(kind)
     else {
@@ -263,7 +267,7 @@
       <DrawCanvas video={videoEl} target={view.identity} active={busyPointer} emoji={placing ? selectedEmoji : null} />
     {/if}
     {#if controllingMouse}
-      <ControlLayer video={videoEl} />
+      <ControlLayer video={videoEl} game={settings.value.control.gameMode} onlock={(l) => (mouseLocked = l)} />
     {/if}
   {/if}
 
@@ -347,8 +351,39 @@
     {#if ctl && canControl && !busyPointer}
       <span class="drawing-hint" title="Aperte Esc 3 vezes seguidas para sair do controle">
         <Icon name={ctl.keyboard ? 'keyboard' : 'mouse'} size={13} />
-        <span class="hint-text">Controlando {ctl.mouse && ctl.keyboard ? 'mouse e teclado' : ctl.mouse ? 'o mouse' : 'o teclado'} — Esc 3× para sair</span>
+        <span class="hint-text">
+          {#if controllingMouse && gameMode}
+            {mouseLocked ? 'Modo jogo — Esc solta o mouse' : 'Modo jogo — clique no vídeo para prender o mouse'}
+          {:else}
+            Controlando {ctl.mouse && ctl.keyboard ? 'mouse e teclado' : ctl.mouse ? 'o mouse' : 'o teclado'} — Esc 3× para sair
+          {/if}
+        </span>
       </span>
+      {#if controllingMouse}
+        <button
+          class="btn sm"
+          class:on={gameMode}
+          title="Modo jogo: para jogos em que o mouse controla a câmera (o cursor fica preso no vídeo e só o movimento é enviado)"
+          onclick={() => settings.set({ control: { gameMode: !gameMode } })}
+        >
+          <Icon name="gamepad" size={15} /> <span class="hint-text">Modo jogo</span>
+        </button>
+        {#if gameMode}
+          <label class="sens" title="Sensibilidade do mouse no modo jogo">
+            <span class="hint-text">Sensib.</span>
+            <input
+              type="range"
+              min="0.1"
+              max="5"
+              step="0.05"
+              value={settings.value.control.gameSensitivity}
+              oninput={(e) => settings.set({ control: { gameSensitivity: Number((e.target as HTMLInputElement).value) } })}
+              ondblclick={() => settings.set({ control: { gameSensitivity: 1 } })}
+            />
+            <span class="pct">{settings.value.control.gameSensitivity.toFixed(2)}×</span>
+          </label>
+        {/if}
+      {/if}
     {/if}
     <div class="spacer"></div>
     {#if canControl && !compact && view.allowMouse}
@@ -637,6 +672,17 @@
   .pct.boost {
     color: var(--warn);
     font-weight: 600;
+  }
+  .sens {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  .sens input {
+    width: 100px;
+    accent-color: var(--accent);
   }
   .emoji-current {
     padding: 2px 6px;
