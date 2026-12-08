@@ -1,0 +1,9 @@
+node_modules/
+out/
+dist/
+build/
+resources/bin/
+native/KamiNative/bin/
+native/KamiNative/obj/
+*.log
+*.tsbuildinfo

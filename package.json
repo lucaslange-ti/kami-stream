@@ -1,0 +1,38 @@
+{
+  "name": "kami-stream",
+  "productName": "Kami Stream",
+  "version": "0.2.0",
+  "description": "Compartilhamento de tela entre amigos, hospedado no seu próprio PC.",
+  "main": "./out/main/index.js",
+  "author": "Lucas Lange",
+  "license": "UNLICENSED",
+  "private": true,
+  "scripts": {
+    "setup": "node scripts/fetch-livekit.mjs && node scripts/build-native.mjs && node scripts/make-icon.mjs",
+    "native": "node scripts/build-native.mjs",
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.web.json && tsc --noEmit -p tsconfig.node.json",
+    "start": "electron-vite preview",
+    "dist": "npm run setup && electron-vite build && electron-builder --win --x64 --publish never",
+    "release": "npm run setup && electron-vite build && electron-builder --win --x64 --publish always"
+  },
+  "dependencies": {
+    "electron-updater": "6.8.11",
+    "livekit-server-sdk": "2.19.2"
+  },
+  "devDependencies": {
+    "@rolldown/binding-win32-x64-msvc": "1.2.16",
+    "@sveltejs/vite-plugin-svelte": "7.3.1",
+    "@tsconfig/svelte": "5.0.8",
+    "@types/node": "22.20.5",
+    "electron": "45.2.3",
+    "electron-builder": "26.18.0",
+    "electron-vite": "6.0.0",
+    "livekit-client": "2.23.0",
+    "svelte": "5.57.3",
+    "svelte-check": "4.7.8",
+    "typescript": "5.9.3",
+    "vite": "8.3.6"
+  }
+}

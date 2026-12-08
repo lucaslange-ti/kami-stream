@@ -1,0 +1,47 @@
+appId: com.kami.stream
+productName: Kami Stream
+copyright: Uso pessoal
+directories:
+  output: dist
+  buildResources: build
+files:
+  - out/**/*
+  - package.json
+  - '!**/*.map'
+extraResources:
+  - from: resources/bin
+    to: bin
+    filter:
+      - livekit-server.exe
+      - kami-native.exe
+      - kami-native.exe.config
+  - from: build/icon.png
+    to: icon.png
+asarUnpack: []
+publish:
+  provider: github
+  owner: lucaslange-ti
+  repo: kami-stream
+  releaseType: release
+protocols:
+  - name: Kami Stream
+    schemes:
+      - kamistream
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+  icon: build/icon.ico
+  executableName: KamiStream
+nsis:
+  oneClick: true
+  perMachine: false
+  allowElevation: false
+  runAfterFinish: true
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  shortcutName: Kami Stream
+  deleteAppDataOnUninstall: false
+  artifactName: KamiStream-Setup-${version}.${ext}
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
