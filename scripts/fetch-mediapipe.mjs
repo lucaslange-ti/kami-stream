@@ -1,6 +1,7 @@
 // Prepara os arquivos de IA da câmera (MediaPipe, Apache-2.0) em resources/mediapipe:
 //  - wasm/: runtime copiado de node_modules/@mediapipe/tasks-vision
 //  - models/: segmentação de pessoa (fundo) e detector de rosto (aprimoramento/enquadramento)
+//    e pontos do rosto (maquiagem)
 // Os modelos são baixados uma vez só (ficam fora do git; vão no instalador).
 import { copyFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -13,7 +14,9 @@ const MODELS = {
   'selfie_segmenter.tflite':
     'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite',
   'blaze_face_short_range.tflite':
-    'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/latest/blaze_face_short_range.tflite'
+    'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/latest/blaze_face_short_range.tflite',
+  'face_landmarker.task':
+    'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task'
 }
 
 mkdirSync(join(out, 'wasm'), { recursive: true })

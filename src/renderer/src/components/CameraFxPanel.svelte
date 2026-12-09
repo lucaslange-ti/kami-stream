@@ -12,10 +12,11 @@
     saveCustomBackground,
     type CameraFilter
   } from '../lib/camera-filters'
-  import { defaultCameraFx, type CameraFx, type DeepPartial } from '../../../shared/types'
+  import { defaultCameraFx, defaultCameraMakeup, type CameraFx, type CameraMakeup, type DeepPartial } from '../../../shared/types'
   import { ZOOM_MIN } from '../lib/camera-fx'
+  import { BLUSH_COLORS, BROW_COLORS, LINER_COLORS, LIP_COLORS, MAKEUP_PRESETS, SHADOW_COLORS } from '../lib/face-makeup'
 
-  type Tab = 'enquadrar' | 'fundo' | 'filtros' | 'ajustes' | 'ia'
+  type Tab = 'enquadrar' | 'fundo' | 'filtros' | 'ajustes' | 'rosto' | 'ia'
   let tab = $state<Tab>('enquadrar')
   const fx = $derived(settings.value.camera.fx)
   let snapshot = $state<string | null>(null)
@@ -64,12 +65,53 @@
     if (session.cameraOn) await session.restartCamera()
   }
 
+  function setMakeup(patch: Partial<CameraMakeup>): void {
+    void settings.set({ camera: { fx: { makeup: patch } } })
+  }
+
+  /** Combinação pronta que bate com os valores atuais (para destacar o botão). */
+  const activePreset = $derived(
+    MAKEUP_PRESETS.find((p) =>
+      Object.entries(p.value).every(([k, v]) => fx.makeup[k as keyof CameraMakeup] === v)
+    )?.id ?? null
+  )
+
   function reset(): void {
     void settings.set({ camera: { fx: defaultCameraFx() } })
   }
 
   const thumbStyle = (f: CameraFilter): string => (f.css ? `filter: ${f.css}` : '')
 </script>
+
+{#snippet makeupRow(label: string, key: keyof CameraMakeup, colorKey: keyof CameraMakeup | null, colors: string[])}
+  {@const v = fx.makeup[key] as number}
+  <div class="mk" class:off={v <= 0}>
+    <label class="slider">
+      <span class="row">
+        <span>{label}</span>
+        <span class="val">{v > 0 ? `${Math.round(v * 100)}%` : 'desligado'}</span>
+      </span>
+      <input type="range" min="0" max="1" step="0.02" value={v} oninput={(e) => setMakeup({ [key]: num(e) })} />
+    </label>
+    {#if colorKey}
+      <div class="swatches">
+        {#each colors as c (c)}
+          <button
+            class="sw"
+            class:sel={fx.makeup[colorKey] === c}
+            style:background={c}
+            title={c}
+            aria-label={`Cor ${c}`}
+            onclick={() => setMakeup({ [colorKey]: c, ...(v <= 0 ? { [key]: 0.5 } : {}) })}
+          ></button>
+        {/each}
+        <label class="sw custom" title="Outra cor">
+          <input type="color" value={fx.makeup[colorKey] as string} oninput={(e) => setMakeup({ [colorKey]: (e.target as HTMLInputElement).value })} />
+        </label>
+      </div>
+    {/if}
+  </div>
+{/snippet}
 
 {#snippet slider(label: string, key: keyof CameraFx, min: number, max: number, step: number, fmt: (v: number) => string, neutral: number)}
   {@const v = fx[key] as number}
@@ -101,7 +143,7 @@
   {/if}
 
   <nav class="tabs">
-    {#each [['enquadrar', 'Enquadrar'], ['fundo', 'Fundo'], ['filtros', 'Filtros'], ['ajustes', 'Ajustes'], ['ia', 'IA']] as [id, label] (id)}
+    {#each [['enquadrar', 'Enquadrar'], ['fundo', 'Fundo'], ['filtros', 'Filtros'], ['ajustes', 'Ajustes'], ['rosto', 'Rosto'], ['ia', 'IA']] as [id, label] (id)}
       <button class:active={tab === id} onclick={() => (tab = id as Tab)}>{label}</button>
     {/each}
   </nav>
@@ -208,7 +250,39 @@
         </div>
         <Toggle checked={fx.lowLight} label="Modo pouca luz" onchange={(v) => set({ lowLight: v })} />
       </div>
+    {:else if tab === 'rosto'}
+      <h4>Combinações prontas</h4>
+      <div class="presets">
+        {#each MAKEUP_PRESETS as p (p.id)}
+          <button class="btn sm" class:on={activePreset === p.id} onclick={() => setMakeup({ ...defaultCameraMakeup(), ...p.value })}>{p.name}</button>
+        {/each}
+        <button class="btn sm" onclick={() => setMakeup(defaultCameraMakeup())}>Sem maquiagem</button>
+      </div>
+      <h4>Batom</h4>
+      {@render makeupRow('Intensidade', 'lips', 'lipColor', LIP_COLORS)}
+      <div class="seg">
+        <button class:active={fx.makeup.lipFinish === 'gloss'} onclick={() => setMakeup({ lipFinish: 'gloss' })}>Brilho</button>
+        <button class:active={fx.makeup.lipFinish === 'matte'} onclick={() => setMakeup({ lipFinish: 'matte' })}>Fosco</button>
+      </div>
+      <h4>Blush</h4>
+      {@render makeupRow('Intensidade', 'blush', 'blushColor', BLUSH_COLORS)}
+      <h4>Sombra</h4>
+      {@render makeupRow('Intensidade', 'shadow', 'shadowColor', SHADOW_COLORS)}
+      <h4>Delineado</h4>
+      {@render makeupRow('Intensidade', 'liner', 'linerColor', LINER_COLORS)}
+      <h4>Sobrancelhas</h4>
+      {@render makeupRow('Intensidade', 'brows', 'browColor', BROW_COLORS)}
+      <h4>Olheiras</h4>
+      {@render makeupRow('Disfarçar olheiras', 'concealer', null, [])}
+      <p class="note">A IA marca 478 pontos do seu rosto em cada quadro (MediaPipe, no seu computador) e a maquiagem acompanha seus movimentos.</p>
     {:else}
+      <div class="ai-row">
+        <div>
+          <b>Compensar luz da tela</b>
+          <p>Para quarto escuro com o monitor iluminando o rosto: quando a tela fica branca ou escura, a IA corrige na hora o brilho e a cor do seu rosto, mantendo a imagem estável.</p>
+        </div>
+        <Toggle checked={fx.screenLight} label="Compensar luz da tela" onchange={(v) => set({ screenLight: v })} />
+      </div>
       <div class="ai-row">
         <div>
           <b>Aprimoramento automático</b>
@@ -468,6 +542,46 @@
     font-size: 12px;
     color: var(--text-2);
     line-height: 1.45;
+  }
+  .presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .mk {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .mk.off .swatches {
+    opacity: 0.6;
+  }
+  .swatches {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .sw {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border-radius: 50%;
+    border: 2px solid var(--border-strong);
+    cursor: pointer;
+  }
+  .sw.sel {
+    border-color: var(--text);
+    box-shadow: 0 0 0 2px var(--accent);
+  }
+  .sw.custom {
+    position: relative;
+    background: conic-gradient(#f44336, #ffeb3b, #4caf50, #03a9f4, #9c27b0, #f44336);
+  }
+  .sw.custom input {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    cursor: pointer;
   }
   .note {
     margin: 4px 0 0;

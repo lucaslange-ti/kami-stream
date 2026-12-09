@@ -55,6 +55,40 @@ export interface Bounds {
 
 export type CameraBackground = 'none' | 'blur' | 'image'
 
+/** Maquiagem virtual (pontos do rosto por IA). Intensidades de 0 a 1; 0 = desligado. */
+export interface CameraMakeup {
+  lips: number
+  lipColor: string
+  lipFinish: 'matte' | 'gloss'
+  blush: number
+  blushColor: string
+  shadow: number
+  shadowColor: string
+  liner: number
+  linerColor: string
+  brows: number
+  browColor: string
+  /** Disfarçar olheiras. */
+  concealer: number
+}
+
+export function defaultCameraMakeup(): CameraMakeup {
+  return {
+    lips: 0,
+    lipColor: '#c2185b',
+    lipFinish: 'gloss',
+    blush: 0,
+    blushColor: '#f06292',
+    shadow: 0,
+    shadowColor: '#8d6e63',
+    liner: 0,
+    linerColor: '#1a1a1a',
+    brows: 0,
+    browColor: '#3e2723',
+    concealer: 0
+  }
+}
+
 export interface CameraFx {
   // enquadramento
   zoom: number
@@ -92,6 +126,9 @@ export interface CameraFx {
   // IA
   autoEnhance: boolean
   autoFrame: boolean
+  /** Compensar a luz do monitor: corrige em tempo real o brilho/cor do rosto quando a tela clareia ou escurece. */
+  screenLight: boolean
+  makeup: CameraMakeup
 }
 
 export function defaultCameraFx(): CameraFx {
@@ -121,7 +158,9 @@ export function defaultCameraFx(): CameraFx {
     lowLight: false,
     wide: false,
     autoEnhance: false,
-    autoFrame: false
+    autoFrame: false,
+    screenLight: false,
+    makeup: defaultCameraMakeup()
   }
 }
 

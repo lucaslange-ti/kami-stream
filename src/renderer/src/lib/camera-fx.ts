@@ -1,6 +1,7 @@
-import { FaceDetector, FilesetResolver, ImageSegmenter } from '@mediapipe/tasks-vision'
+import { FaceDetector, FaceLandmarker, FilesetResolver, ImageSegmenter } from '@mediapipe/tasks-vision'
 import type { CameraFx } from '../../../shared/types'
 import { BACKGROUND_BY_ID, FILTER_BY_ID, loadCustomBackground, paintFill } from './camera-filters'
+import { LandmarkSmoother, drawMakeup, makeupActive } from './face-makeup'
 
 // APIs do Chromium (Insertable Streams) ainda fora do lib.dom do TypeScript.
 declare class MediaStreamTrackProcessor<T> {
@@ -18,7 +19,9 @@ declare class MediaStreamTrackGenerator<T> extends MediaStreamTrack {
  *  2. fundo desfocado ou trocado por imagem (segmentação de pessoa, IA)
  *  3. suavizar pele (só na região do rosto quando ele é detectado)
  *  4. aprimoramento automático (IA): exposição medida no rosto, balanço de branco, níveis + nitidez (WebGL)
- *  5. filtro + ajustes de cor; vinheta e granulado
+ *     + compensar luz da tela (IA): exposição/cor do rosto corrigidas rápido quando o monitor clareia/escurece
+ *  5. maquiagem (pontos do rosto, IA)
+ *  6. filtro + ajustes de cor; vinheta e granulado
  * Tudo neutro → o quadro passa direto, sem custo.
  */
 
@@ -40,11 +43,50 @@ async function createWithFallback<T>(make: (delegate: 'GPU' | 'CPU') => Promise<
   }
 }
 
+type Fileset = Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>
+let filesetPromise: Promise<Fileset> | null = null
+function fileset(): Promise<Fileset> {
+  filesetPromise ??= FilesetResolver.forVisionTasks(`${ASSETS}/wasm`).catch((e) => {
+    filesetPromise = null
+    throw e
+  })
+  return filesetPromise
+}
+
+let landmarkerPromise: Promise<FaceLandmarker | null> | null = null
+
+/** Pontos do rosto (478), carregado só quando a maquiagem é usada. */
+function landmarker(): Promise<FaceLandmarker | null> {
+  landmarkerPromise ??= fileset()
+    .then((files) =>
+      createWithFallback((delegate) =>
+        FaceLandmarker.createFromOptions(files, {
+          baseOptions: { modelAssetPath: `${ASSETS}/models/face_landmarker.task`, delegate },
+          runningMode: 'VIDEO',
+          numFaces: 1,
+          minFaceDetectionConfidence: 0.5,
+          minFacePresenceConfidence: 0.5,
+          minTrackingConfidence: 0.5
+        })
+      )
+    )
+    .then((lm) => {
+      if (!lm) landmarkerPromise = null
+      return lm
+    })
+    .catch((e) => {
+      console.warn('[camera-fx] falha ao carregar os pontos do rosto:', e)
+      landmarkerPromise = null
+      return null
+    })
+  return landmarkerPromise
+}
+
 function vision(): Promise<{ segmenter: ImageSegmenter | null; face: FaceDetector | null }> {
   visionPromise ??= (async () => {
-    const fileset = await FilesetResolver.forVisionTasks(`${ASSETS}/wasm`)
+    const files = await fileset()
     const segmenter = await createWithFallback((delegate) =>
-      ImageSegmenter.createFromOptions(fileset, {
+      ImageSegmenter.createFromOptions(files, {
         baseOptions: { modelAssetPath: `${ASSETS}/models/selfie_segmenter.tflite`, delegate },
         runningMode: 'VIDEO',
         outputConfidenceMasks: true,
@@ -52,7 +94,7 @@ function vision(): Promise<{ segmenter: ImageSegmenter | null; face: FaceDetecto
       })
     )
     const face = await createWithFallback((delegate) =>
-      FaceDetector.createFromOptions(fileset, {
+      FaceDetector.createFromOptions(files, {
         baseOptions: { modelAssetPath: `${ASSETS}/models/blaze_face_short_range.tflite`, delegate },
         runningMode: 'VIDEO',
         minDetectionConfidence: 0.5
@@ -115,6 +157,13 @@ precision highp float;
 in vec2 uv; out vec4 o;
 uniform sampler2D tex; uniform vec2 px;
 uniform vec3 gain; uniform float black; uniform float white; uniform float gamma; uniform float sharp;
+uniform float expo; uniform float knee;
+vec3 softClip(vec3 x) {
+  // Acima do "joelho" os realces são comprimidos em vez de estourar.
+  vec3 over = max(x - knee, 0.0);
+  float r = max(1.0 - knee, 0.001);
+  return min(x, vec3(knee)) + r * (1.0 - exp(-over / r));
+}
 void main() {
   vec3 c = texture(tex, uv).rgb;
   if (sharp > 0.0) {
@@ -122,7 +171,8 @@ void main() {
               texture(tex, uv + vec2(0.0, px.y)).rgb + texture(tex, uv - vec2(0.0, px.y)).rgb) * 0.25;
     c = c + (c - b) * sharp;
   }
-  c = c * gain;
+  c = c * gain * expo;
+  if (knee < 0.999) c = softClip(c);
   c = clamp((c - black) / max(0.05, white - black), 0.0, 1.0);
   c = pow(c, vec3(gamma));
   o = vec4(c, 1.0);
@@ -135,6 +185,9 @@ interface GlParams {
   gamma: number
   sharp: number
   denoise: number
+  /** Exposição (multiplicador) e início da compressão dos realces (1 = sem compressão). */
+  expo: number
+  knee: number
 }
 
 class GlPass {
@@ -250,6 +303,8 @@ class GlPass {
     gl.uniform1f(u('white'), p.white)
     gl.uniform1f(u('gamma'), p.gamma)
     gl.uniform1f(u('sharp'), p.sharp)
+    gl.uniform1f(u('expo'), p.expo)
+    gl.uniform1f(u('knee'), p.knee)
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
     return this.canvas
   }
@@ -304,7 +359,9 @@ function isNeutral(fx: CameraFx): boolean {
     !fx.grain &&
     !fx.smoothSkin &&
     !fx.autoEnhance &&
-    !fx.autoFrame
+    !fx.autoFrame &&
+    !fx.screenLight &&
+    !makeupActive(fx.makeup)
   )
 }
 
@@ -352,6 +409,16 @@ export class CameraProcessor {
   // estado suavizado
   private view = { cx: 0.5, cy: 0.5, zoom: 1 }
   private auto = { r: 1, g: 1, b: 1, black: 0, white: 1, gamma: 1 }
+  /** Luz da tela: exposição e cor atuais (rápidas) e cor de referência do rosto (lenta). */
+  private screen = { expo: 1, knee: 1, r: 1, g: 1, b: 1, refRg: 0, refBg: 0 }
+
+  // maquiagem
+  private marks: FaceLandmarker | null = null
+  private marksLoading = false
+  private marksSmooth = new LandmarkSmoother()
+  private marksPts: Float32Array | null = null
+  private marksSeen = 0
+  private makeupCanvas = canvas2d()
 
   // leitura da câmera (a fonte pode ser trocada sem mexer na faixa publicada)
   private writer: WritableStreamDefaultWriter<VideoFrame>
@@ -538,6 +605,111 @@ export class CameraProcessor {
     })
   }
 
+  private ensureMarks(): void {
+    if (this.marks || this.marksLoading) return
+    this.marksLoading = true
+    void landmarker().then((lm) => {
+      this.marks = lm
+      if (!lm) {
+        this.onAiError('Não foi possível carregar a IA da maquiagem neste computador')
+        // tenta de novo daqui a um tempo (não a cada quadro)
+        setTimeout(() => (this.marksLoading = false), 15000)
+      } else this.marksLoading = false
+    })
+  }
+
+  /**
+   * Luz da tela: mede o rosto a cada quadro e calcula, rápido, a exposição que o deixa num
+   * brilho constante (clareia quando a tela escurece, segura quando ela clareia) e tira o tom que a
+   * cor da tela joga no rosto, comparando com a cor "normal" do rosto (média lenta).
+   * Mede a imagem antes da correção: não realimenta a si mesma (sem oscilar).
+   */
+  private measureScreen(src: OffscreenCanvas, face: FaceBox | null): void {
+    const [s, sctx] = this.small
+    const sw = 64
+    const shh = Math.max(16, Math.round((64 * src.height) / src.width))
+    fit(s, sw, shh)
+    sctx.drawImage(src, 0, 0, sw, shh)
+    const d = sctx.getImageData(0, 0, sw, shh).data
+    // Região: o miolo do rosto (sem cabelo/fundo); sem rosto, o centro da imagem.
+    let x0: number, x1: number, y0: number, y1: number
+    if (face && face.w > 4) {
+      x0 = ((face.x + face.w * 0.2) / src.width) * sw
+      x1 = ((face.x + face.w * 0.8) / src.width) * sw
+      y0 = ((face.y + face.h * 0.25) / src.height) * shh
+      y1 = ((face.y + face.h * 0.85) / src.height) * shh
+    } else {
+      x0 = sw * 0.3
+      x1 = sw * 0.7
+      y0 = shh * 0.25
+      y1 = shh * 0.75
+    }
+    const X0 = clamp(Math.floor(x0), 0, sw - 1)
+    const X1 = clamp(Math.ceil(x1), X0 + 1, sw)
+    const Y0 = clamp(Math.floor(y0), 0, shh - 1)
+    const Y1 = clamp(Math.ceil(y1), Y0 + 1, shh)
+    let lum = 0
+    let r = 0
+    let g = 0
+    let b = 0
+    let clip = 0
+    let n = 0
+    for (let y = Y0; y < Y1; y++) {
+      for (let x = X0; x < X1; x++) {
+        const i = (y * sw + x) * 4
+        const l = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255
+        lum += l
+        r += d[i]
+        g += d[i + 1]
+        b += d[i + 2]
+        if (l > 0.95) clip++
+        n++
+      }
+    }
+    if (!n) return
+    lum /= n
+    const clipFrac = clip / n
+    const target = 0.48
+    let expo = Math.pow(target / Math.max(0.02, lum), 0.9)
+    // Rosto estourado: a média engana (está "preso" no branco), então segura mais.
+    if (clipFrac > 0.08) expo *= 1 - Math.min(0.35, clipFrac * 0.6)
+    expo = clamp(expo, 0.55, 3.2)
+    // Ao clarear, comprime os realces para o fundo/tela não estourarem junto.
+    const knee = expo > 1 ? Math.max(0.7, 1 - (expo - 1) * 0.45) : 1
+    const k = face ? 0.3 : 0.15
+    const sl = this.screen
+    sl.expo = ema(sl.expo, expo, k)
+    sl.knee = ema(sl.knee, knee, k)
+
+    // Cor: compara a proporção R/G e B/G do rosto com a de referência.
+    if (face && g > 0 && lum > 0.06 && clipFrac < 0.3) {
+      const rg = r / g
+      const bg = b / g
+      if (!sl.refRg) {
+        sl.refRg = rg
+        sl.refBg = bg
+      } else {
+        sl.refRg = ema(sl.refRg, rg, 0.008)
+        sl.refBg = ema(sl.refBg, bg, 0.008)
+      }
+      let gr = clamp(sl.refRg / rg, 0.85, 1.18)
+      let gb = clamp(sl.refBg / bg, 0.85, 1.18)
+      let gg = 1
+      // Mantém o brilho (só muda a cor).
+      const norm = 0.299 * gr + 0.587 * gg + 0.114 * gb
+      gr /= norm
+      gg /= norm
+      gb /= norm
+      sl.r = ema(sl.r, gr, 0.3)
+      sl.g = ema(sl.g, gg, 0.3)
+      sl.b = ema(sl.b, gb, 0.3)
+    } else {
+      sl.r = ema(sl.r, 1, 0.1)
+      sl.g = ema(sl.g, 1, 0.1)
+      sl.b = ema(sl.b, 1, 0.1)
+    }
+  }
+
   private timestamp(frame: VideoFrame): number {
     // MediaPipe exige tempo sempre crescente (ms).
     const ts = Math.max(this.lastTs + 1, Math.round((frame.timestamp ?? performance.now() * 1000) / 1000))
@@ -560,15 +732,54 @@ export class CameraProcessor {
     // "Pouca luz" = aprimoramento automático + clarear + redutor de chuvisco forte.
     const autoEnhance = fx.autoEnhance || fx.lowLight
     const denoise = Math.max(clamp(fx.denoise, 0, 1), fx.lowLight ? 0.65 : 0)
-    const needsAi = fx.background !== 'none' || autoEnhance || fx.autoFrame || fx.smoothSkin > 0
+    const makeup = makeupActive(fx.makeup)
+    const wantsFace = autoEnhance || fx.autoFrame || fx.smoothSkin > 0 || fx.screenLight
+    const needsAi = fx.background !== 'none' || wantsFace
     if (needsAi) this.ensureAi()
+    if (makeup) this.ensureMarks()
     const ts = this.timestamp(frame)
 
     const srcW = frame.displayWidth
     const srcH = frame.displayHeight
 
-    // ── rosto (IA), ~10 vezes por segundo ──
-    if (this.ai?.face && (autoEnhance || fx.autoFrame || fx.smoothSkin > 0) && this.frameNo % 3 === 0) {
+    // ── pontos do rosto (maquiagem), todo quadro ──
+    let usedMarks = false
+    if (makeup && this.marks) {
+      try {
+        const res = this.marks.detectForVideo(frame, ts)
+        const lm = res.faceLandmarks[0]
+        if (lm && lm.length >= 468) {
+          this.marksPts = this.marksSmooth.update(lm)
+          this.marksSeen = this.frameNo
+          // A caixa do rosto sai de graça dos pontos (dispensa o detector).
+          let x0 = 1
+          let y0 = 1
+          let x1 = 0
+          let y1 = 0
+          for (const p of lm) {
+            if (p.x < x0) x0 = p.x
+            if (p.y < y0) y0 = p.y
+            if (p.x > x1) x1 = p.x
+            if (p.y > y1) y1 = p.y
+          }
+          this.faceRaw = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+          this.faceSeen = this.frameNo
+          usedMarks = true
+        } else if (this.frameNo - this.marksSeen > 6) {
+          this.marksPts = null
+          this.marksSmooth.reset()
+        }
+      } catch {
+        /* quadro descartado pela IA */
+      }
+    } else if (!makeup && this.marksPts) {
+      this.marksPts = null
+      this.marksSmooth.reset()
+    }
+
+    // ── rosto (IA), ~10 vezes por segundo (15 na luz da tela) ──
+    const faceEvery = fx.screenLight ? 2 : 3
+    if (!usedMarks && this.ai?.face && wantsFace && this.frameNo % faceEvery === 0) {
       try {
         const det = this.ai.face.detectForVideo(frame, ts)
         const best = det.detections
@@ -644,19 +855,35 @@ export class CameraProcessor {
     } else fctx.drawImage(frame, sx, sy, sw, sh, -dw / 2, -dh / 2, dw, dh)
     fctx.restore()
 
+    // Ponto normalizado da câmera → coordenadas do quadro enquadrado (mesma transformação do desenho).
+    let rx = -dw / 2
+    let ry = -dh / 2
+    let rw = dw
+    let rh = dh
+    if (zoomOut < 0.999) {
+      rw = dw * zoomOut
+      rh = dh * zoomOut
+      rx = -rw / 2 + clamp(fx.panX, -1, 1) * ((dw - rw) / 2)
+      ry = -rh / 2 + clamp(1 + fx.panY, -1, 1) * ((dh - rh) / 2)
+    }
+    const rad = (rot * Math.PI) / 180
+    const cos = Math.round(Math.cos(rad))
+    const sin = Math.round(Math.sin(rad))
+    const fh = fx.flipH ? -1 : 1
+    const fv = fx.flipV ? -1 : 1
+    const toFrame = (nx: number, ny: number): { x: number; y: number } => {
+      const u = (rx + ((nx * srcW - sx) / sw) * rw) * fh
+      const v = (ry + ((ny * srcH - sy) / sh) * rh) * fv
+      return { x: W / 2 + u * cos - v * sin, y: H / 2 + u * sin + v * cos }
+    }
 
-    // Rosto nas coordenadas do quadro enquadrado (sem giro, aproximado).
+    // Rosto nas coordenadas do quadro enquadrado.
     let face: FaceBox | null = null
-    if (this.faceRaw && !sideways && !rot && zoomOut >= 0.999) {
+    if (this.faceRaw) {
       const f = this.faceRaw
-      face = {
-        x: ((f.x * srcW - sx) / sw) * W,
-        y: ((f.y * srcH - sy) / sh) * H,
-        w: ((f.w * srcW) / sw) * W,
-        h: ((f.h * srcH) / sh) * H
-      }
-      if (fx.flipH) face.x = W - face.x - face.w
-      if (fx.flipV) face.y = H - face.y - face.h
+      const a = toFrame(f.x, f.y)
+      const b = toFrame(f.x + f.w, f.y + f.h)
+      face = { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(b.x - a.x), h: Math.abs(b.y - a.y) }
     }
 
     // ── 2. fundo ──
@@ -668,18 +895,48 @@ export class CameraProcessor {
     // ── 3. suavizar pele ──
     if (fx.smoothSkin > 0) stage = this.smooth(stage, fx.smoothSkin, face, W, H)
 
-    // ── 4. aprimoramento automático + nitidez (WebGL) ──
-    // ── 4. redutor de chuvisco + aprimoramento automático + nitidez (WebGL) ──
-    if (autoEnhance || fx.sharpness > 0 || denoise > 0) {
-      if (autoEnhance && this.frameNo % 6 === 0) this.measure(stage, face, fx.lowLight)
+    // ── 4. redutor de chuvisco + aprimoramento automático + luz da tela + nitidez (WebGL) ──
+    if (fx.screenLight) {
+      this.measureScreen(stage, face)
+    } else if (this.screen.expo !== 1 || this.screen.refRg) {
+      this.screen = { expo: 1, knee: 1, r: 1, g: 1, b: 1, refRg: 0, refBg: 0 }
+    }
+    // Clarear muito realça o chuvisco: o redutor entra junto, proporcional ao ganho.
+    const sl = this.screen
+    const denoiseAll = fx.screenLight ? Math.max(denoise, clamp((sl.expo - 1.35) * 0.45, 0, 0.5)) : denoise
+    if (autoEnhance || fx.sharpness > 0 || denoiseAll > 0 || fx.screenLight) {
+      if (autoEnhance && this.frameNo % 6 === 0) this.measure(stage, face, fx.lowLight, fx.screenLight)
       const a = autoEnhance ? this.auto : { r: 1, g: 1, b: 1, black: 0, white: 1, gamma: 1 }
+      const s = fx.screenLight ? sl : { expo: 1, knee: 1, r: 1, g: 1, b: 1 }
       // Nitidez automática menor quando o redutor está forte (senão ela devolve o chuvisco).
-      const sharp = clamp(fx.sharpness, 0, 1) * 1.6 + (autoEnhance ? 0.25 * (1 - denoise * 0.7) : 0)
-      const glOut = this.runGl(stage, { gain: [a.r, a.g, a.b], black: a.black, white: a.white, gamma: a.gamma, sharp, denoise })
+      const sharp = clamp(fx.sharpness, 0, 1) * 1.6 + (autoEnhance ? 0.25 * (1 - denoiseAll * 0.7) : 0)
+      const glOut = this.runGl(stage, {
+        gain: [a.r * s.r, a.g * s.g, a.b * s.b],
+        black: a.black,
+        white: a.white,
+        gamma: a.gamma,
+        sharp,
+        denoise: denoiseAll,
+        expo: s.expo,
+        knee: s.knee
+      })
       if (glOut) stage = glOut
     }
 
-    // ── 5. filtro + ajustes, vinheta, granulado ──
+    // ── 5. maquiagem ──
+    if (makeup && this.marksPts) {
+      const [mc, mctx] = this.makeupCanvas
+      fit(mc, W, H)
+      mctx.globalCompositeOperation = 'source-over'
+      mctx.globalAlpha = 1
+      mctx.filter = 'none'
+      mctx.drawImage(stage, 0, 0, W, H)
+      const p = this.marksPts
+      drawMakeup(mctx, (i) => toFrame(p[i * 2], p[i * 2 + 1]), fx.makeup)
+      stage = mc
+    }
+
+    // ── 6. filtro + ajustes, vinheta, granulado ──
     const [oc, octx] = this.out
     fit(oc, W, H)
     const filter = FILTER_BY_ID.get(fx.filter) ?? FILTER_BY_ID.get('none')!
@@ -885,7 +1142,7 @@ export class CameraProcessor {
   }
 
   /** Estatísticas para o aprimoramento automático (exposição no rosto, balanço de branco, níveis). */
-  private measure(src: OffscreenCanvas, face: FaceBox | null, lowLight = false): void {
+  private measure(src: OffscreenCanvas, face: FaceBox | null, lowLight = false, screenLight = false): void {
     const [s, sctx] = this.small
     const sw = 64
     const shh = Math.max(16, Math.round((64 * src.height) / src.width))
@@ -936,7 +1193,8 @@ export class CameraProcessor {
     const lum = refN ? ref / refN : 0.5
     const norm = clamp((lum - black) / Math.max(0.05, white - black), 0.02, 0.98)
     const target = (face ? 0.56 : 0.5) + (lowLight ? 0.06 : 0)
-    const gamma = clamp(Math.log(target) / Math.log(norm), 0.55, 1.5)
+    // Com a luz da tela ligada, a exposição do rosto já é cuidada por ela (as duas brigariam).
+    const gamma = screenLight ? 1 : clamp(Math.log(target) / Math.log(norm), 0.55, 1.5)
 
     // Balanço de branco (mundo cinza), com força moderada.
     let r = 1
